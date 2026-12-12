@@ -1,6 +1,33 @@
 # Pear Desktop (Rust)
 
-Native Rust rewrite of [pear-devs/pear-desktop](https://github.com/pear-devs/pear-desktop): a lightweight YouTube Music desktop client built on OS WebViews (`tao` + `wry`) with 38 built-in plugins, custom CSS themes, an async HTTP/WebSocket remote control API, Discord Rich Presence, Last.fm/ListenBrainz scrobbling, SponsorBlock, synced lyrics, and OS media controls.
+[![Release](https://img.shields.io/github/v/release/YaPrivetik/pear-desktop-rs)](https://github.com/YaPrivetik/pear-desktop-rs/releases/latest)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#requirements)
+[![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](#requirements)
+
+Native Rust rewrite of [pear-devs/pear-desktop](https://github.com/pear-devs/pear-desktop): a lightweight YouTube Music desktop client built on native OS WebViews (`tao` + `wry`) with 38 built-in plugins, custom CSS themes, an async HTTP/WebSocket remote control API, Discord Rich Presence, Last.fm/ListenBrainz scrobbling, SponsorBlock, synced lyrics, and OS media controls.
+
+> **Early Release Notice:** `pear-desktop-rs` is under active development (`v0.1.0`). Bugs or layout breakages can happen, especially when YouTube Music updates its web UI. If something breaks, please [open an issue](https://github.com/YaPrivetik/pear-desktop-rs/issues) with reproduction steps.
+
+## Quick Download
+
+No Rust toolchain is required to try the app on Windows 10/11:
+
+1. Download `pear-desktop-rs.exe` (~5 MB) from [GitHub Releases](https://github.com/YaPrivetik/pear-desktop-rs/releases/latest).
+2. Run the executable directly (uses the Microsoft Edge WebView2 Runtime already present on Windows 10/11).
+
+## Pear Desktop vs Pear Desktop Rust
+
+| Feature | Pear Desktop (Original) | Pear Desktop Rust (`RustPear`) |
+|---|---|---|
+| **Core Stack** | Electron (Node.js + bundled Chromium) | Rust (`tao` + `wry` + `tokio` + `axum`) |
+| **WebView Engine** | Bundled Chromium | OS native WebView (Edge WebView2 on Windows) |
+| **Executable Size** | Bundled Electron runtime | Single `4.99 MB` binary (`v0.1.0` x86_64) |
+| **Backend & Plugins** | JavaScript / TypeScript in Node.js | Native async Rust (`tokio`) + 38 built-in plugins |
+| **Audio DSP Overhead** | Depends on plugin scripts | Lazy `AudioContext` (initialized only when EQ/Compressor/Visualizer/Skip-Silences are enabled) |
+| **Remote API (`26538`)** | Fastify / Node.js | `axum` HTTP + WebSocket with `--api-only` headless mode |
+| **Platform Support** | Windows, macOS, Linux | Windows 10/11 primary target (cross-platform `tao`/`wry` core) |
+| **License** | MIT | Apache-2.0 |
 
 ## Architecture
 
@@ -122,6 +149,10 @@ cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 cargo run -- --smoke-test --config-dir "$env:TEMP\pear-smoke" --smoke-timeout 25
 ```
+
+## Contributing & Support
+
+If you find this project useful, consider giving it a star on GitHub to help others discover it. Bug reports, feature ideas, and pull requests are welcome in [Issues](https://github.com/YaPrivetik/pear-desktop-rs/issues).
 
 ## Attribution
 
