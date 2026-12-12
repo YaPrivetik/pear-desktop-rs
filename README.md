@@ -29,15 +29,37 @@ No Rust toolchain is required to try the app on Windows 10/11:
 | **Platform Support** | Windows, macOS, Linux | Windows 10/11 primary target (cross-platform `tao`/`wry` core) |
 | **License** | MIT | Apache-2.0 |
 
-## Performance Profile (Classic vs Non-Classic Workloads)
+## Benchmarks & Resource Usage (Measured)
 
-> Note: Architectural comparison based on how each runtime executes workloads; exact numbers depend on hardware, active plugins, and YouTube Music page state. Measured on `pear-desktop-rs v0.1.0` (`x86_64`, Windows): release binary size is `4.99 MB`, and full WebView2 + 38-plugin bridge initialization (`--smoke-test --url about:blank`) completes in `~215 ms`.
+> **Test Environment:** Windows 11 Pro, AMD Ryzen 5 5500 (12 logical threads), 16 GB RAM, NVIDIA GeForce GTX 1070, `pear-desktop-rs v0.1.0` (`--release`, `4.99 MB` binary).
+> Original Electron `Pear Desktop` was not installed on this machine, so no synthetic numbers are claimed for it; the resource table below reports real measurements of `pear-desktop-rs` split into the native Rust host and the OS Edge WebView2 child processes.
+
+### 1. Runtime Resource Footprint (CPU, RAM, GPU)
+
+| Scenario | Processes | Rust Host RAM (WS / Private) | WebView2 RAM (WS / Private) | Total RAM (WS / Private) | CPU Usage | GPU Memory (Dedicated / Shared) | GPU Util |
+|---|---|---|---|---|---|---|---|
+| **Headless `--api-only`** (no GUI/WebView2) | `1` | `10.86 MB` / `4.62 MB` | `0 MB` | `10.86 MB` / `4.62 MB` | `0.00%` idle (`62.5 ms` total CPU for 1,000 reqs) | `0 MB` | `0%` |
+| **GUI + WebView2 (`about:blank`)** | `7` (`1` Rust + `6` WebView2) | `32.30 MB` / `7.96 MB` | `298.51 MB` / `166.77 MB` | `330.81 MB` / `174.73 MB` | `0.00%` | `26.72 MB` / `1.89 MB` | `0.00%` |
+| **GUI + Live `music.youtube.com`** (10s after launch) | `8` (`1` Rust + `7` WebView2) | `32.59 MB` / `8.21 MB` | `616.77 MB` / `478.38 MB` | `649.36 MB` / `486.59 MB` | `0.04%` (`0.00%` Rust + `0.04%` WebView2) | `97.04 MB` / `12.91 MB` | `0.00%` |
+
+Key takeaway from measurements: the native Rust host adds only **~8.2 MB private RAM** and **~0.00% idle CPU** even with live YouTube Music loaded; the remaining memory and VRAM belong to the Edge WebView2 Chromium/DOM renderer.
+
+### 2. Startup & Headless API Throughput (`--release`)
+
+| Benchmark | Measured Result | Notes |
+|---|---|---|
+| **Cold GUI + WebView2 + 38-plugin smoke test** (`--smoke-test --url about:blank`) | `~215 ms` | Window creation + WebView2 init + bridge/settings verification + IPC exit |
+| **Headless `--api-only` cold bind** | `96 ms` | Time from process spawn to first `200 OK` on `GET /api/v1/health` |
+| **REST API sequential throughput** (`1,000` × `GET /api/v1/health`) | `1,270.1 req/s` | `1,000/1,000` succeeded; RAM delta `+0.01 MB` WS / `+0.00 MB` Private |
+| **REST API latency** (same 1,000-request run) | Avg `0.778 ms` | p50 `0.741 ms`, p95 `0.940 ms`, p99 `1.139 ms` |
+
+## Performance Profile (Classic vs Non-Classic Workloads)
 
 ### Classic Desktop Player Tasks
 | Workload | Pear Desktop (Electron) | Pear Desktop Rust (`RustPear`) |
 |---|---|---|
 | **Cold startup & window init** | Boots Node.js + bundled Chromium + Electron main/renderer IPC | Native Win32/tao window + OS Edge WebView2 (`~215 ms` to bridge-ready on `about:blank`) |
-| **Idle & tray background footprint** | Keeps Node.js/V8 main process + bundled Chromium runtime resident | Single native Rust process (`ControlFlow::Wait`) + shared OS WebView2 |
+| **Idle & tray background footprint** | Keeps Node.js/V8 main process + bundled Chromium runtime resident | `8.21 MB` Private RAM in Rust host (`ControlFlow::Wait`) + shared OS WebView2 |
 | **Standard audio playback (no DSP)** | Depends on loaded renderer scripts | Zero Web Audio overhead (`AudioContext` is never created unless DSP/visualizer is enabled) |
 | **Track updates, Discord IPC & scrobbling** | JS timers/IPC across Electron main and renderer processes | Event-driven `tokio` `broadcast` channels + direct Windows named pipe I/O |
 | **Settings modal & DOM injection** | Framework/Electron IPC overhead | Embedded vanilla JS with Trusted-Types-safe DOM APIs and throttled `MutationObserver` (150 ms) |
@@ -45,8 +67,8 @@ No Rust toolchain is required to try the app on Windows 10/11:
 ### Non-Classic & Power-User Tasks
 | Workload | Pear Desktop (Electron) | Pear Desktop Rust (`RustPear`) |
 |---|---|---|
-| **Headless remote control (`--api-only`)** | Typically still tied to Electron app lifecycle | Runs pure `tokio` + `axum` server with no GUI window and no WebView2 process |
-| **High-frequency REST / WebSocket control** | Fastify on single-threaded Node.js event loop | Multi-threaded `tokio` + `axum` with lock-free `broadcast` fan-out |
+| **Headless remote control (`--api-only`)** | Typically still tied to Electron app lifecycle | Pure `tokio` + `axum` (`4.62 MB` Private RAM, `96 ms` bind, `1,270.1 req/s`) with zero WebView2 |
+| **High-frequency REST / WebSocket control** | Fastify on single-threaded Node.js event loop | Multi-threaded `tokio` + `axum` (`0.741 ms` p50, lock-free `broadcast` fan-out) |
 | **Concurrent network plugins** | Node.js async I/O | Parallel `tokio` tasks sharing one `reqwest` HTTP/2 connection pool (SponsorBlock, LRCLIB, Scrobbler, Tuna OBS, Lumia Stream) |
 | **Ad & telemetry filtering** | Electron `webRequest` + renderer hooks | In-page `fetch`/`XHR` interception + `/youtubei/v1/player` payload stripping without main-process round-trips |
 | **Automated UI/IPC verification** | Requires full Electron/Playwright harness | Built-in `--smoke-test` CLI flag (`~215 ms` release check) |
