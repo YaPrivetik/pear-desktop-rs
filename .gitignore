@@ -1,0 +1,25 @@
+# Rust build artifacts (large target directory)
+/target/
+**/*.rs.bk
+
+# Keep Cargo.lock tracked for reproducible binary builds
+
+# Runtime / test artifacts
+.pear-desktop-rs/
+smoke-report.json
+instance.port
+*.tmp
+*.bak
+*.log
+
+# Environment & local secrets
+.env
+.env.*
+
+# IDE / OS metadata
+.idea/
+.vscode/*
+!.vscode/extensions.json
+Thumbs.db
+Desktop.ini
+.DS_Store

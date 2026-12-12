@@ -1,0 +1,251 @@
+/* Pear Desktop Plugin Styles */
+:root {
+  --pear-accent: #7ae582;
+  --pear-surface: rgba(18, 18, 20, 0.88);
+  --pear-border: rgba(255, 255, 255, 0.12);
+}
+
+.pear-nav-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 10px;
+  z-index: 9999;
+}
+
+.pear-nav-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  min-width: 30px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.08);
+  color: #f4f4f6;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s ease, transform 0.1s ease;
+}
+
+.pear-nav-btn:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.pear-nav-btn:active {
+  transform: scale(0.95);
+}
+
+.pear-nav-btn--pear {
+  border-color: rgba(122, 229, 130, 0.45);
+  color: #b7f5bc;
+}
+
+.pear-clock {
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.78);
+  padding: 0 8px;
+  user-select: none;
+}
+
+.pear-floating-trigger {
+  position: fixed;
+  top: 12px;
+  right: 16px;
+  z-index: 99990;
+}
+
+/* Toast notification */
+.pear-toast {
+  position: fixed;
+  bottom: 92px;
+  right: 22px;
+  z-index: 99995;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: rgba(20, 22, 26, 0.94);
+  border: 1px solid rgba(122, 229, 130, 0.4);
+  color: #f3f5f8;
+  font-size: 13px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(8px);
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+
+.pear-toast.visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+/* SponsorBlock progress markers */
+.pear-sb-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 4px;
+  pointer-events: none;
+  z-index: 15;
+}
+
+.pear-sb-seg {
+  position: absolute;
+  top: 0;
+  height: 100%;
+  background: #00d400;
+  opacity: 0.78;
+  border-radius: 2px;
+}
+
+/* Synced Lyrics Panel */
+#pear-lyrics-panel {
+  position: fixed;
+  right: 20px;
+  bottom: 96px;
+  width: 340px;
+  max-height: 420px;
+  display: flex;
+  flex-direction: column;
+  border-radius: 14px;
+  background: rgba(16, 17, 21, 0.92);
+  backdrop-filter: blur(18px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.55);
+  color: #f1f3f6;
+  z-index: 99980;
+  overflow: hidden;
+  font-family: system-ui, -apple-system, Segoe UI, sans-serif;
+}
+
+#pear-lyrics-panel.hidden {
+  display: none;
+}
+
+.pear-lyrics-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: #b7f5bc;
+}
+
+.pear-lyrics-body {
+  padding: 12px 14px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pear-lyric-line {
+  font-size: 14px;
+  line-height: 1.45;
+  color: rgba(255, 255, 255, 0.48);
+  cursor: pointer;
+  padding: 4px 6px;
+  border-radius: 6px;
+  transition: color 0.16s ease, background 0.16s ease, transform 0.16s ease;
+}
+
+.pear-lyric-line:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(255, 255, 255, 0.85);
+}
+
+.pear-lyric-line.active {
+  color: #ffffff;
+  font-weight: 600;
+  font-size: 15px;
+  background: rgba(122, 229, 130, 0.14);
+}
+
+/* Playback Speed & Player Bar Pills */
+.pear-player-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 8px;
+}
+
+.pear-pill-btn {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.08);
+  color: #f3f4f6;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pear-pill-btn:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+/* Visualizer canvas */
+#pear-visualizer-canvas {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 72px;
+  height: 64px;
+  width: 100%;
+  pointer-events: none;
+  z-index: 90;
+  opacity: 0.65;
+}
+
+/* Visual plugin CSS hooks */
+html.pear-blur-navbar ytmusic-nav-bar {
+  background: rgba(12, 12, 14, 0.68) !important;
+  backdrop-filter: blur(20px) saturate(140%) !important;
+}
+
+html.pear-transparent-player ytmusic-app-layout,
+html.pear-transparent-player ytmusic-player-page,
+html.pear-transparent-player ytmusic-player-bar {
+  background: rgba(14, 14, 18, 0.78) !important;
+}
+
+html.pear-unobtrusive-player ytmusic-player-bar {
+  height: 60px !important;
+}
+
+html.pear-hide-video #song-video,
+html.pear-hide-video .html5-video-player video {
+  opacity: 0 !important;
+}
+
+html.pear-ambient-mode ytmusic-player-page::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(circle at 30% 40%, var(--pear-album-glow, rgba(122, 229, 130, 0.18)), transparent 65%);
+  z-index: 0;
+}
+
+html.pear-album-theme ytmusic-player-bar {
+  border-top: 1px solid var(--pear-album-accent, rgba(122, 229, 130, 0.35)) !important;
+}
+
+html.pear-perf-mode *,
+html.pear-perf-mode *::before,
+html.pear-perf-mode *::after {
+  animation-duration: 0.001ms !important;
+  transition-duration: 0.001ms !important;
+  backdrop-filter: none !important;
+  box-shadow: none !important;
+}

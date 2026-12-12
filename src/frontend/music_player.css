@@ -1,0 +1,37 @@
+/* Core Pear Desktop YouTube Music desktop polish */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.22);
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.38);
+}
+
+html.pear-hide-upgrade ytmusic-pivot-bar-item-renderer[tab-id="SPunlimited"],
+html.pear-hide-upgrade tp-yt-paper-item[page-type="SPunlimited"],
+html.pear-hide-upgrade a[href*="/music_premium"],
+html.pear-hide-upgrade ytmusic-mealbar-promo-renderer {
+  display: none !important;
+}
+
+html.pear-like-hide #like-button-renderer {
+  display: none !important;
+}
+
+html.pear-like-force ytmusic-player-bar #like-button-renderer {
+  display: inline-flex !important;
+  opacity: 1 !important;
+  visibility: visible !important;
+}
+
+html.pear-like-swap ytmusic-like-button-renderer {
+  display: inline-flex !important;
+  flex-direction: row-reverse !important;
+}

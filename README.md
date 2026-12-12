@@ -1,0 +1,132 @@
+# Pear Desktop (Rust)
+
+Native Rust rewrite of [pear-devs/pear-desktop](https://github.com/pear-devs/pear-desktop): a lightweight YouTube Music desktop client built on OS WebViews (`tao` + `wry`) with 38 built-in plugins, custom CSS themes, an async HTTP/WebSocket remote control API, Discord Rich Presence, Last.fm/ListenBrainz scrobbling, SponsorBlock, synced lyrics, and OS media controls.
+
+## Architecture
+
+- **Window & WebView**: `tao` + `wry` using the native OS WebView (Microsoft Edge WebView2 on Windows) instead of bundling Chromium/Electron.
+- **Event-Driven Backend**: Multi-threaded `tokio` runtime with `broadcast::Sender<PlayerEvent>` and `Arc<RwLock<PlayerState>>`.
+- **Trusted-Types-Safe Frontend Bridge**: Embedded vanilla JS/CSS injected via `WebViewBuilder::with_initialization_script` using safe DOM APIs (zero `innerHTML`). `AudioContext` is created lazily only when audio DSP or visualizer plugins are enabled.
+- **Hardened IPC & Local API**: Origin-validated WebView IPC, sanitized frontend bootstrap state (backend tokens/secrets are never exposed to page scripts), per-installation random HMAC-SHA256 secret for `api-server`, and environment-variable toast notifications.
+
+## Requirements
+
+- **OS**: Windows 10/11 with Microsoft Edge WebView2 Runtime (preinstalled on Windows 11 and modern Windows 10)
+- **Toolchain**: Rust **1.88+** (Edition 2024)
+- **Optional**:
+  - `yt-dlp` and `ffmpeg` on `PATH` for the **Downloader** plugin
+  - User-provided **Last.fm API Key / Secret** (or `LASTFM_API_KEY` / `LASTFM_API_SECRET` environment variables) or a **ListenBrainz** token for **Scrobbler**
+
+## Build & Run
+
+```powershell
+cargo build --release
+.\target\release\pear-desktop-rs.exe
+```
+
+### CLI Options
+
+```text
+Usage: pear-desktop-rs [OPTIONS] [URL]
+
+Options:
+  --url <URL>               Open specific YouTube Music or test URL
+  --config-dir <PATH>       Override config & webview storage directory
+  --devtools                Open WebView DevTools on startup
+  --smoke-test              Run automated WebView2/IPC/plugin smoke test and exit
+  --smoke-timeout <SECS>    Smoke test timeout in seconds (default: 25)
+  --api-only                Run headless backend/API server without GUI window
+  -v, --version             Print version
+  -h, --help                Print help
+```
+
+## Built-in Plugins (38)
+
+### Privacy & Performance (3)
+| ID | Name | Runtime | Description |
+|---|---|---|---|
+| `do-not-track` | Adblocker & Do Not Track | Hybrid | Blocks YouTube Music ads, tracking requests, and player ad payloads (enabled by default) |
+| `performance-improvement` | Performance Improvement | Frontend | Reduces heavy CSS blurs, shadows, and animations |
+| `auth-proxy-adapter` | Proxy Adapter | Backend | Routes app and backend plugin traffic through HTTP/HTTPS/SOCKS5 proxy |
+
+### Core & UI (16)
+| ID | Name | Runtime | Description |
+|---|---|---|---|
+| `navigation` | Navigation Buttons | Frontend | Adds Back and Forward buttons to the top navbar (enabled by default) |
+| `in-app-menu` | In-App Menu | Frontend | Adds Pear Settings button and quick control bar inside the UI (enabled by default) |
+| `notifications` | Notifications | Backend | Shows native Windows toast notifications on track changes |
+| `shortcuts` | Shortcuts & Media Keys | Backend | Registers global hotkeys and OS media control keys (enabled by default) |
+| `taskbar-mediacontrol` | Taskbar Media Controls | Backend | Integrates playback state with OS SMTC / media controls (enabled by default) |
+| `album-color-theme` | Album Color Theme | Frontend | Tints UI accents from the current album cover |
+| `ambient-mode` | Ambient Mode | Frontend | Adds a soft ambient glow behind player artwork |
+| `blur-nav-bar` | Blur Navigation Bar | Frontend | Applies translucent blur to the top navigation bar |
+| `transparent-player` | Transparent Player | Frontend | Makes player surfaces semi-transparent |
+| `unobtrusive-player` | Unobtrusive Player | Frontend | Compacts the player bar and removes non-essential chrome |
+| `picture-in-picture` | Picture-in-Picture | Frontend | Adds a Picture-in-Picture toggle button to the player bar |
+| `visualizer` | Audio Visualizer | Frontend | Renders a spectrum visualizer synced to playback |
+| `clock` | Navbar Clock | Frontend | Displays a digital clock in the top bar |
+| `album-actions` | Album Actions | Frontend | Adds quick shuffle/queue helpers on album and playlist pages |
+| `video-toggle` | Video Toggle | Frontend | Switches between Song/Video modes or hides video |
+| `captions-selector` | Captions Selector | Frontend | Remembers and selects preferred caption language |
+
+### Audio & Playback (13)
+| ID | Name | Runtime | Description |
+|---|---|---|---|
+| `sponsorblock` | SponsorBlock | Hybrid | Skips sponsor, intro, outro, and non-music segments |
+| `synced-lyrics` | Synced Lyrics | Hybrid | Fetches time-synced lyrics from LRCLIB with click-to-seek |
+| `equalizer` | Equalizer | Frontend | 10-band Web Audio equalizer (32 Hz to 16 kHz) |
+| `audio-compressor` | Audio Compressor | Frontend | Balances dynamic range with `DynamicsCompressorNode` |
+| `exponential-volume` | Exponential Volume | Frontend | Applies a natural logarithmic volume curve |
+| `precise-volume` | Precise Volume | Frontend | Scroll-wheel volume control over the player bar with HUD |
+| `playback-speed` | Playback Speed | Frontend | Adjustable playback rate (0.25x to 2.0x) |
+| `quality-changer` | Quality Changer | Frontend | Prefers a configured video/audio stream quality |
+| `skip-disliked-songs` | Skip Disliked Songs | Frontend | Automatically skips disliked tracks |
+| `skip-silences` | Skip Silences | Frontend | Accelerates through quiet silent sections |
+| `crossfade` | Crossfade | Frontend | Smoothly fades volume across track transitions |
+| `disable-autoplay` | Disable Autoplay | Frontend | Prevents automatic playback on launch |
+| `custom-output-device` | Custom Output Device | Frontend | Selects a specific audio output device via `setSinkId` |
+
+### Integrations (6)
+| ID | Name | Runtime | Description |
+|---|---|---|---|
+| `discord` | Discord Rich Presence | Backend | Displays the current track on Discord via native IPC |
+| `api-server` | API Server | Backend | HTTP REST & WebSocket remote control API on port `26538` |
+| `scrobbler` | Scrobbler | Backend | Scrobbles tracks to Last.fm and ListenBrainz |
+| `downloader` | Downloader | Hybrid | Downloads audio tracks via `yt-dlp` |
+| `tuna-obs` | Tuna OBS | Backend | Pushes live track updates to Tuna OBS HTTP server |
+| `lumiastream` | Lumia Stream | Backend | Pushes playback and song updates to Lumia Stream |
+
+## Remote Control API (`api-server`)
+
+When `api-server` is enabled (or when launched with `--api-only`), the server listens on `127.0.0.1:26538` by default.
+
+1. Request an access token (when `authStrategy` is `AUTH_AT_FIRST`, the default):
+   ```powershell
+   curl.exe -X POST http://127.0.0.1:26538/auth/my-client
+   ```
+2. Call REST endpoints with `Authorization: Bearer <accessToken>`:
+   - `GET /api/v1/health` (unauthenticated status check)
+   - `GET /api/v1/song`, `GET /api/v1/queue`, `GET /api/v1/volume`, `GET /api/v1/repeat-mode`, `GET /api/v1/shuffle`, `GET /api/v1/like-state`, `GET /api/v1/plugins`
+   - `POST /api/v1/play`, `/pause`, `/toggle-play`, `/next`, `/previous`, `/like`, `/dislike`, `/toggle-mute`, `/shuffle`, `/seek-to`, `/volume`, `/switch-repeat`, `/search`, `/queue`, `DELETE /api/v1/queue/{index}`
+   - `GET /api/v1/ws`: real-time player event stream & control WebSocket
+
+## Configuration & Custom CSS Themes
+
+- **Default config path (Windows)**: `%APPDATA%\pear-devs\pear-desktop-rs\config\config.json` (override with `--config-dir <PATH>` or `PEAR_CONFIG_DIR`).
+- **Settings UI**: Press `Ctrl+,` or click the Pear Settings button in the navbar to configure plugins, options, and local `.css` themes.
+
+## Tests & Verification
+
+```powershell
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+cargo run -- --smoke-test --config-dir "$env:TEMP\pear-smoke" --smoke-timeout 25
+```
+
+## Attribution
+
+Inspired by and compatible with the plugin ecosystem and API design of [pear-devs/pear-desktop](https://github.com/pear-devs/pear-desktop) (MIT).
+
+## License
+
+Licensed under the **Apache License, Version 2.0** (see [LICENSE](LICENSE)).
