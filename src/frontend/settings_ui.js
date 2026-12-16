@@ -76,6 +76,14 @@
       const freqs = ["32", "64", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
       const bands = Array.isArray(pCfg.bands) ? pCfg.bands.slice() : new Array(10).fill(0);
       while (bands.length < 10) bands.push(0);
+      let eqTimer = null;
+      const flushEq = () => {
+        if (eqTimer) {
+          clearTimeout(eqTimer);
+          eqTimer = null;
+        }
+        patchFn({ bands: bands.slice() });
+      };
       freqs.forEach((label, idx) => {
         const col = el("div", "pear-eq-band");
         const slider = el("input");
@@ -86,8 +94,13 @@
         slider.value = String(bands[idx] || 0);
         slider.addEventListener("input", () => {
           bands[idx] = Number(slider.value);
-          patchFn({ bands });
+          if (window.__PEAR_PLUGINS__ && typeof window.__PEAR_PLUGINS__.setEqualizerBandsLive === "function") {
+            window.__PEAR_PLUGINS__.setEqualizerBandsLive(bands);
+          }
+          clearTimeout(eqTimer);
+          eqTimer = setTimeout(flushEq, 180);
         });
+        slider.addEventListener("change", flushEq);
         col.appendChild(slider);
         col.appendChild(el("span", "", label));
         grid.appendChild(col);
@@ -245,16 +258,23 @@
       const defOpt = el("option", "", "System Default");
       defOpt.value = "";
       sel.appendChild(defOpt);
-      if (navigator.mediaDevices && typeof navigator.mediaDevices.enumerateDevices === "function") {
-        navigator.mediaDevices.enumerateDevices().then((devs) => {
-          for (const d of devs) {
-            if (d.kind === "audiooutput") {
-              const o = el("option", "", d.label || ("Device " + d.deviceId.slice(0, 8)));
-              o.value = d.deviceId;
-              if (pCfg.sinkId === d.deviceId) o.selected = true;
-              sel.appendChild(o);
-            }
+      const populateDevices = (devs) => {
+        if (!sel.isConnected) return;
+        for (const d of devs) {
+          if (d.kind === "audiooutput") {
+            const o = el("option", "", d.label || ("Device " + d.deviceId.slice(0, 8)));
+            o.value = d.deviceId;
+            if (pCfg.sinkId === d.deviceId) o.selected = true;
+            sel.appendChild(o);
           }
+        }
+      };
+      if (Array.isArray(state.cachedAudioDevices)) {
+        populateDevices(state.cachedAudioDevices);
+      } else if (navigator.mediaDevices && typeof navigator.mediaDevices.enumerateDevices === "function") {
+        navigator.mediaDevices.enumerateDevices().then((devs) => {
+          state.cachedAudioDevices = devs;
+          populateDevices(devs);
         }).catch(() => {});
       }
       sel.addEventListener("change", () => patchFn({ sinkId: sel.value }));
@@ -556,15 +576,24 @@
       state.ctrl = ctrl;
     },
     open() {
+      state.cachedAudioDevices = null;
       ensureModal();
       if (!state.overlay) return;
       renderBody();
       state.overlay.classList.remove("hidden");
     },
     close() {
-      if (state.overlay) state.overlay.classList.add("hidden");
+      if (state.overlay) {
+        state.overlay.classList.add("hidden");
+        const body = state.overlay.querySelector(".pear-modal-body");
+        if (body) clearChildren(body);
+      }
+      state.cachedAudioDevices = null;
     },
-    refresh() {
+    refresh(nextBootstrap) {
+      if (nextBootstrap && typeof nextBootstrap === "object") {
+        state.bootstrap = nextBootstrap;
+      }
       if (state.overlay && !state.overlay.classList.contains("hidden")) {
         const active = document.activeElement;
         if (

@@ -750,7 +750,8 @@ pub fn run(args: CliArgs) -> i32 {
 
     // WebView2 setup
     let themes = config_store.load_theme_css();
-    let init_script = frontend::build_initialization_script(&cfg, &themes);
+    let init_script =
+        frontend::build_initialization_script_with_options(&cfg, &themes, allow_local_and_about);
 
     let mut web_context = WebContext::new(Some(config_store.webview_data_dir()));
     let wv_visible = !args.smoke_test && (start_visible || tray.is_none());

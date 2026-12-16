@@ -51,6 +51,15 @@ pub fn build_sync_state_js(config: &AppConfig, themes: &[ThemeCss]) -> String {
 
 /// Composes the full initialization script injected into WebView2 before page scripts run.
 pub fn build_initialization_script(config: &AppConfig, themes: &[ThemeCss]) -> String {
+    build_initialization_script_with_options(config, themes, false)
+}
+
+/// Composes the initialization script with explicit local/about origin allowance (for `--smoke-test` / `--url`).
+pub fn build_initialization_script_with_options(
+    config: &AppConfig,
+    themes: &[ThemeCss],
+    allow_local_and_about: bool,
+) -> String {
     let lang = Language::from_opt(config.options.language.as_deref());
     let sanitized = config.sanitized_for_frontend();
     let payload = BootstrapPayload {
@@ -74,8 +83,14 @@ pub fn build_initialization_script(config: &AppConfig, themes: &[ThemeCss]) -> S
 
     format!(
         "(function() {{\n\
-  window.__PEAR_BOOTSTRAP__ = {bootstrap_json};\n\
-  window.__PEAR_CORE_CSS__ = {core_css_json};\n\
+  if (window !== window.top) return;\n\
+  const __pearHost = (location && location.hostname ? location.hostname : \"\").toLowerCase();\n\
+  const __pearProto = (location && location.protocol ? location.protocol : \"\").toLowerCase();\n\
+  const __pearAllowLocal = {allow_local_and_about};\n\
+  const __pearAllowed = __pearHost === \"music.youtube.com\" || (__pearAllowLocal && (__pearProto === \"about:\" || __pearHost === \"127.0.0.1\" || __pearHost === \"localhost\"));\n\
+  if (!__pearAllowed) return;\n\
+  const __PEAR_BOOTSTRAP__ = {bootstrap_json};\n\
+  const __PEAR_CORE_CSS__ = {core_css_json};\n\
   {BRIDGE_JS}\n\
   {PLUGINS_JS}\n\
   {SETTINGS_UI_JS}\n\

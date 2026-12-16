@@ -4,6 +4,8 @@
 
   const EQ_FREQS = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 
+  const sourceNodeCache = new WeakMap();
+
   const runtime = {
     config: { options: {}, plugins: {} },
     ctrl: null,
@@ -25,7 +27,14 @@
     crossfadeTimer: null,
     silenceSinceMs: 0,
     silenceSkipping: false,
+    silenceBuf: null,
     userTargetVolume: null,
+    cachedAccent: "#7ae582",
+    colorSeq: 0,
+    lastNavSig: "",
+    lastPillsSig: "",
+    wheelBar: null,
+    wheelHandler: null,
   };
 
   function isEnabled(id) {
@@ -57,12 +66,37 @@
     }
   }
 
+  function disconnectAudioNodes() {
+    if (runtime.sourceNode) {
+      try { runtime.sourceNode.disconnect(); } catch (_) {}
+    }
+    if (Array.isArray(runtime.eqFilters)) {
+      runtime.eqFilters.forEach((f) => {
+        try { f.disconnect(); } catch (_) {}
+      });
+    }
+    if (runtime.compressorNode) {
+      try { runtime.compressorNode.disconnect(); } catch (_) {}
+    }
+    if (runtime.analyserNode) {
+      try { runtime.analyserNode.disconnect(); } catch (_) {}
+    }
+  }
+
   function ensureAudioGraph(video) {
     if (!video) return;
     if (!needsAudioGraph()) {
-      if (runtime.connectedVideo === video) {
-        resetAudioProcessingNodes();
+      if (runtime.audioCtx && sourceNodeCache.has(video)) {
+        const cachedSource = sourceNodeCache.get(video);
+        disconnectAudioNodes();
+        try {
+          cachedSource.disconnect();
+          cachedSource.connect(runtime.audioCtx.destination);
+        } catch (_) {}
+        runtime.sourceNode = cachedSource;
+        runtime.connectedVideo = video;
       }
+      resetAudioProcessingNodes();
       return;
     }
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -72,13 +106,17 @@
       if (!runtime.audioCtx) {
         runtime.audioCtx = new AudioCtx();
       }
-      if (runtime.audioCtx.state === "suspended") {
+      if (runtime.audioCtx.state === "suspended" && !video.paused) {
         runtime.audioCtx.resume().catch(() => {});
       }
-      if (runtime.connectedVideo !== video) {
-        runtime.sourceNode = runtime.audioCtx.createMediaElementSource(video);
-        runtime.connectedVideo = video;
 
+      let source = sourceNodeCache.get(video);
+      if (!source) {
+        source = runtime.audioCtx.createMediaElementSource(video);
+        sourceNodeCache.set(video, source);
+      }
+
+      if (!runtime.eqFilters.length) {
         runtime.eqFilters = EQ_FREQS.map((freq, idx) => {
           const f = runtime.audioCtx.createBiquadFilter();
           f.type = idx === 0 ? "lowshelf" : idx === EQ_FREQS.length - 1 ? "highshelf" : "peaking";
@@ -87,20 +125,35 @@
           f.gain.value = 0;
           return f;
         });
-
+      }
+      if (!runtime.compressorNode) {
         runtime.compressorNode = runtime.audioCtx.createDynamicsCompressor();
+      }
+      if (!runtime.analyserNode) {
         runtime.analyserNode = runtime.audioCtx.createAnalyser();
         runtime.analyserNode.fftSize = 128;
+      }
 
-        let prev = runtime.sourceNode;
+      disconnectAudioNodes();
+      runtime.sourceNode = source;
+      runtime.connectedVideo = video;
+
+      let prev = source;
+      if (isEnabled("equalizer")) {
         for (const f of runtime.eqFilters) {
           prev.connect(f);
           prev = f;
         }
-        prev.connect(runtime.compressorNode);
-        runtime.compressorNode.connect(runtime.analyserNode);
-        runtime.analyserNode.connect(runtime.audioCtx.destination);
       }
+      if (isEnabled("audio-compressor")) {
+        prev.connect(runtime.compressorNode);
+        prev = runtime.compressorNode;
+      }
+      if (isEnabled("visualizer") || isEnabled("skip-silences")) {
+        prev.connect(runtime.analyserNode);
+        prev = runtime.analyserNode;
+      }
+      prev.connect(runtime.audioCtx.destination);
 
       // Apply Equalizer gains
       const eq = pCfg("equalizer");
@@ -135,12 +188,44 @@
     root.classList.toggle("pear-perf-mode", isEnabled("performance-improvement"));
     const vt = pCfg("video-toggle");
     root.classList.toggle("pear-hide-video", isEnabled("video-toggle") && Boolean(vt.hideVideo));
+    if (!isEnabled("album-color-theme") && !isEnabled("ambient-mode")) {
+      root.style.removeProperty("--pear-album-accent");
+      root.style.removeProperty("--pear-album-glow");
+      runtime.cachedAccent = "#7ae582";
+    }
+  }
+
+  function syncClockTimer() {
+    if (isEnabled("clock") && !document.hidden) {
+      const el = document.getElementById("pear-clock-display");
+      if (el) el.textContent = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      if (!runtime.clockTimer) {
+        runtime.clockTimer = setInterval(() => {
+          if (document.hidden) return;
+          const clockEl = document.getElementById("pear-clock-display");
+          if (clockEl) clockEl.textContent = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+        }, 15000);
+      }
+    } else if (runtime.clockTimer) {
+      clearInterval(runtime.clockTimer);
+      runtime.clockTimer = null;
+    }
   }
 
   function ensureNavbarControls() {
     if (!document.body) return;
     const navBar = document.querySelector("ytmusic-nav-bar .left-content, ytmusic-nav-bar");
     let container = document.getElementById("pear-nav-controls");
+    const sig = `${isEnabled("navigation")}|${isEnabled("in-app-menu")}|${isEnabled("clock")}|${Boolean(navBar)}`;
+    if (container && runtime.lastNavSig === sig) {
+      if (navBar && container.parentElement !== navBar) {
+        container.classList.remove("pear-floating-trigger");
+        navBar.appendChild(container);
+      }
+      syncClockTimer();
+      return;
+    }
+    runtime.lastNavSig = sig;
 
     if (!container) {
       container = document.createElement("div");
@@ -152,6 +237,9 @@
         container.classList.add("pear-floating-trigger");
         document.body.appendChild(container);
       }
+    } else if (navBar && container.parentElement !== navBar) {
+      container.classList.remove("pear-floating-trigger");
+      navBar.appendChild(container);
     }
 
     // Rebuild safely using DOM node removal (Trusted Types compliant)
@@ -192,22 +280,21 @@
       clockSpan.className = "pear-clock";
       clockSpan.textContent = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
       container.appendChild(clockSpan);
-      if (!runtime.clockTimer) {
-        runtime.clockTimer = setInterval(() => {
-          const el = document.getElementById("pear-clock-display");
-          if (el) el.textContent = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-        }, 15000);
-      }
-    } else if (runtime.clockTimer) {
-      clearInterval(runtime.clockTimer);
-      runtime.clockTimer = null;
     }
+    syncClockTimer();
   }
 
   function ensurePlayerBarPills() {
     const rightControls = document.querySelector("ytmusic-player-bar .right-controls-buttons");
     if (!rightControls) return;
+    const rate = isEnabled("playback-speed") ? Number(pCfg("playback-speed").playbackSpeed || 1.0) : 1.0;
+    const pipOn = isEnabled("picture-in-picture") && Boolean(document.pictureInPictureEnabled);
+    const sig = `${isEnabled("playback-speed")}:${rate}|${pipOn}|${isEnabled("synced-lyrics")}|${isEnabled("downloader")}`;
     let wrap = document.getElementById("pear-player-pills");
+    if (wrap && wrap.parentElement === rightControls && runtime.lastPillsSig === sig) {
+      return;
+    }
+    runtime.lastPillsSig = sig;
     if (!wrap) {
       wrap = document.createElement("div");
       wrap.id = "pear-player-pills";
@@ -265,7 +352,14 @@
       lyrBtn.textContent = "Lyrics";
       lyrBtn.addEventListener("click", () => {
         const panel = document.getElementById("pear-lyrics-panel");
-        if (panel) panel.classList.toggle("hidden");
+        if (panel) {
+          panel.classList.toggle("hidden");
+          if (!panel.classList.contains("hidden")) {
+            const v = document.querySelector("video");
+            runtime.activeLyricIdx = -1;
+            if (v) updateActiveLyric(v.currentTime || 0);
+          }
+        }
       });
       wrap.appendChild(lyrBtn);
     }
@@ -346,25 +440,35 @@
   }
 
   function setupPreciseVolumeWheel() {
+    const enabled = isEnabled("precise-volume");
     const bar = document.querySelector("ytmusic-player-bar");
-    if (!bar || bar.__pearWheelBound) return;
-    bar.__pearWheelBound = true;
-    bar.addEventListener(
-      "wheel",
-      (e) => {
-        if (!isEnabled("precise-volume")) return;
-        const v = document.querySelector("video");
-        if (!v) return;
-        e.preventDefault();
-        const step = (Number(pCfg("precise-volume").steps || 2) / 100);
-        const delta = e.deltaY < 0 ? step : -step;
-        const next = Math.max(0, Math.min(1, v.volume + delta));
-        v.volume = next;
-        v.muted = next === 0;
-        if (runtime.ctrl) runtime.ctrl.showToast("Volume: " + Math.round(next * 100) + "%", 900);
-      },
-      { passive: false }
-    );
+    if (!enabled || !bar) {
+      if (runtime.wheelBar && runtime.wheelHandler) {
+        runtime.wheelBar.removeEventListener("wheel", runtime.wheelHandler, { passive: false });
+        runtime.wheelBar = null;
+        runtime.wheelHandler = null;
+      }
+      return;
+    }
+    if (runtime.wheelBar === bar && runtime.wheelHandler) return;
+    if (runtime.wheelBar && runtime.wheelHandler) {
+      runtime.wheelBar.removeEventListener("wheel", runtime.wheelHandler, { passive: false });
+    }
+    const handler = (e) => {
+      if (!isEnabled("precise-volume")) return;
+      const v = document.querySelector("video");
+      if (!v) return;
+      e.preventDefault();
+      const step = (Number(pCfg("precise-volume").steps || 2) / 100);
+      const delta = e.deltaY < 0 ? step : -step;
+      const next = Math.max(0, Math.min(1, v.volume + delta));
+      v.volume = next;
+      v.muted = next === 0;
+      if (runtime.ctrl) runtime.ctrl.showToast("Volume: " + Math.round(next * 100) + "%", 900);
+    };
+    bar.addEventListener("wheel", handler, { passive: false });
+    runtime.wheelBar = bar;
+    runtime.wheelHandler = handler;
   }
 
   function renderSponsorBlockBar() {
@@ -465,7 +569,9 @@
   }
 
   function updateActiveLyric(elapsed) {
-    if (!isEnabled("synced-lyrics") || !runtime.lyricsData || !runtime.lyricsData.synced) return;
+    if (document.hidden || !isEnabled("synced-lyrics") || !runtime.lyricsData || !runtime.lyricsData.synced) return;
+    const panel = document.getElementById("pear-lyrics-panel");
+    if (!panel || panel.classList.contains("hidden")) return;
     const lines = runtime.lyricsData.lines || [];
     let active = -1;
     for (let i = 0; i < lines.length; i++) {
@@ -493,7 +599,14 @@
     let canvas = document.getElementById("pear-visualizer-canvas");
     const v = document.querySelector("video");
     if (!isEnabled("visualizer") || !runtime.analyserNode || !v || v.paused || document.hidden) {
-      if (canvas && !isEnabled("visualizer")) canvas.remove();
+      if (canvas) {
+        if (!isEnabled("visualizer")) {
+          canvas.remove();
+        } else {
+          const ctx = canvas.getContext("2d");
+          if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+        }
+      }
       return;
     }
     if (!canvas && document.body) {
@@ -508,14 +621,15 @@
     const bins = new Uint8Array(runtime.analyserNode.frequencyBinCount);
 
     function draw() {
-      if (!isEnabled("visualizer") || document.hidden || (v && v.paused)) {
+      const curV = runtime.connectedVideo || document.querySelector("video");
+      if (!isEnabled("visualizer") || document.hidden || !curV || curV.paused || !runtime.analyserNode) {
         runtime.vizRaf = 0;
         return;
       }
       runtime.analyserNode.getByteFrequencyData(bins);
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       const barW = canvas.width / bins.length;
-      ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--pear-album-accent").trim() || "#7ae582";
+      ctx.fillStyle = runtime.cachedAccent || "#7ae582";
       for (let i = 0; i < bins.length; i++) {
         const h = (bins[i] / 255) * canvas.height;
         ctx.fillRect(i * barW, canvas.height - h, Math.max(2, barW - 2), h);
@@ -526,10 +640,12 @@
   }
 
   function sampleAlbumColor(imageUrl) {
-    if (!imageUrl || (!isEnabled("album-color-theme") && !isEnabled("ambient-mode"))) return;
+    if (document.hidden || !imageUrl || (!isEnabled("album-color-theme") && !isEnabled("ambient-mode"))) return;
+    const seq = ++runtime.colorSeq;
     const img = new Image();
     img.crossOrigin = "anonymous";
     img.onload = function () {
+      if (seq !== runtime.colorSeq || document.hidden) return;
       try {
         const c = document.createElement("canvas");
         c.width = 8;
@@ -548,7 +664,9 @@
           r = Math.round(r / count);
           g = Math.round(g / count);
           b = Math.round(b / count);
-          document.documentElement.style.setProperty("--pear-album-accent", `rgb(${r}, ${g}, ${b})`);
+          const accent = `rgb(${r}, ${g}, ${b})`;
+          runtime.cachedAccent = accent;
+          document.documentElement.style.setProperty("--pear-album-accent", accent);
           document.documentElement.style.setProperty("--pear-album-glow", `rgba(${r}, ${g}, ${b}, 0.28)`);
         }
       } catch (_) {}
@@ -572,6 +690,11 @@
       renderSponsorBlockBar();
       ensureAlbumActions();
       applyQualityChanger();
+      if (!isEnabled("crossfade") && runtime.crossfadeTimer) {
+        clearInterval(runtime.crossfadeTimer);
+        runtime.crossfadeTimer = null;
+        runtime.userTargetVolume = null;
+      }
       const v = document.querySelector("video");
       if (v) {
         ensureAudioGraph(v);
@@ -606,8 +729,33 @@
       updateVisualizerLoop();
     },
     onPlaybackChanged(isPlaying, video) {
-      if (isPlaying && video) ensureAudioGraph(video);
+      if (isPlaying && video) {
+        ensureAudioGraph(video);
+      } else if (!isPlaying && runtime.audioCtx && runtime.audioCtx.state === "running") {
+        runtime.audioCtx.suspend().catch(() => {});
+      }
       updateVisualizerLoop();
+    },
+    onVisibilityChanged(hidden) {
+      syncClockTimer();
+      updateVisualizerLoop();
+      if (!hidden) {
+        const st = runtime.ctrl && runtime.ctrl.getState ? runtime.ctrl.getState() : null;
+        if (st && st.currentSong && st.currentSong.imageSrc) {
+          sampleAlbumColor(st.currentSong.imageSrc);
+        }
+        const v = document.querySelector("video");
+        if (v) {
+          runtime.activeLyricIdx = -1;
+          updateActiveLyric(v.currentTime || 0);
+        }
+      }
+    },
+    setEqualizerBandsLive(bands) {
+      if (!Array.isArray(runtime.eqFilters) || !Array.isArray(bands)) return;
+      runtime.eqFilters.forEach((filter, i) => {
+        filter.gain.value = isEnabled("equalizer") ? Number(bands[i] || 0) : 0;
+      });
     },
     onSongChanged(song) {
       runtime.currentVideoId = (song && song.videoId) || "";
@@ -628,10 +776,17 @@
           runtime.userTargetVolume = targetVol;
           v.volume = Math.min(0.05, targetVol);
           runtime.crossfadeTimer = setInterval(() => {
+            if (!isEnabled("crossfade") || !v.isConnected) {
+              clearInterval(runtime.crossfadeTimer);
+              runtime.crossfadeTimer = null;
+              runtime.userTargetVolume = null;
+              return;
+            }
             if (v.volume >= targetVol - 0.03) {
               v.volume = targetVol;
               runtime.userTargetVolume = null;
               clearInterval(runtime.crossfadeTimer);
+              runtime.crossfadeTimer = null;
             } else {
               v.volume = Math.min(targetVol, v.volume + 0.06);
             }
@@ -656,7 +811,10 @@
       }
       // Skip silences (full fftSize buffer + 350ms continuous silence threshold)
       if (isEnabled("skip-silences") && runtime.analyserNode && video && !video.paused) {
-        const buf = new Uint8Array(runtime.analyserNode.fftSize);
+        if (!runtime.silenceBuf || runtime.silenceBuf.length !== runtime.analyserNode.fftSize) {
+          runtime.silenceBuf = new Uint8Array(runtime.analyserNode.fftSize);
+        }
+        const buf = runtime.silenceBuf;
         runtime.analyserNode.getByteTimeDomainData(buf);
         let maxDev = 0;
         for (let i = 0; i < buf.length; i++) {

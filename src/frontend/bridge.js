@@ -4,13 +4,21 @@
   window.__PEAR_BRIDGE_INITIALIZED__ = true;
 
   const playerMetadataCache = new Map();
+  const initialBootstrap = typeof __PEAR_BOOTSTRAP__ !== "undefined"
+    ? __PEAR_BOOTSTRAP__
+    : (window.__PEAR_BOOTSTRAP__ || { config: { options: {}, plugins: {} }, catalog: [], themes: [], i18n: {}, version: "0.1.0" });
+  const coreCssText = typeof __PEAR_CORE_CSS__ !== "undefined"
+    ? __PEAR_CORE_CSS__
+    : (window.__PEAR_CORE_CSS__ || "");
   const state = {
-    bootstrap: window.__PEAR_BOOTSTRAP__ || { config: { options: {}, plugins: {} }, catalog: [], themes: [], i18n: {}, version: "0.1.0" },
+    bootstrap: initialBootstrap,
     currentSong: null,
     lastVideoId: "",
     lastLikeState: "",
     lastRepeatMode: "",
     lastShuffle: null,
+    lastReportedPlaying: null,
+    lastThemeSig: null,
     lastTimePost: 0,
     lastReportedUrl: "",
     videoHooked: new WeakSet(),
@@ -285,7 +293,7 @@
     if (!coreStyle) {
       coreStyle = document.createElement("style");
       coreStyle.id = "pear-core-styles";
-      coreStyle.textContent = window.__PEAR_CORE_CSS__ || "";
+      coreStyle.textContent = coreCssText;
       head.appendChild(coreStyle);
     }
     applyThemes(state.bootstrap.themes || []);
@@ -294,9 +302,12 @@
   function applyThemes(themes) {
     const head = document.head || document.documentElement;
     if (!head) return;
+    const list = Array.isArray(themes) ? themes : [];
+    const sig = list.map((t) => (t ? `${t.path || ""}:${String(t.css || "").length}` : "")).join("|");
+    if (sig === state.lastThemeSig) return;
+    state.lastThemeSig = sig;
     document.querySelectorAll("style[data-pear-theme]").forEach((el) => el.remove());
-    if (!Array.isArray(themes)) return;
-    for (const t of themes) {
+    for (const t of list) {
       if (!t || !t.css) continue;
       const st = document.createElement("style");
       st.setAttribute("data-pear-theme", t.path || "custom");
@@ -402,20 +413,31 @@
     }
   }
 
+  function syncPlaybackState(video) {
+    if (!video) return;
+    const isPlaying = Boolean(!video.paused && !video.ended);
+    if (state.lastReportedPlaying !== isPlaying) {
+      state.lastReportedPlaying = isPlaying;
+      postIpc({ type: "playbackStateUpdate", isPlaying, elapsed: video.currentTime || 0 });
+      if (window.__PEAR_PLUGINS__) window.__PEAR_PLUGINS__.onPlaybackChanged(isPlaying, video);
+    }
+  }
+
   function hookVideoElement() {
     const video = document.querySelector("video");
-    if (!video || state.videoHooked.has(video)) return;
+    if (!video) return;
+    if (state.videoHooked.has(video)) {
+      syncPlaybackState(video);
+      return;
+    }
     state.videoHooked.add(video);
 
-    video.addEventListener("play", () => {
-      postIpc({ type: "playbackStateUpdate", isPlaying: true, elapsed: video.currentTime || 0 });
-      if (window.__PEAR_PLUGINS__) window.__PEAR_PLUGINS__.onPlaybackChanged(true, video);
-    });
-    video.addEventListener("pause", () => {
-      postIpc({ type: "playbackStateUpdate", isPlaying: false, elapsed: video.currentTime || 0 });
-      if (window.__PEAR_PLUGINS__) window.__PEAR_PLUGINS__.onPlaybackChanged(false, video);
-    });
+    video.addEventListener("play", () => syncPlaybackState(video));
+    video.addEventListener("playing", () => syncPlaybackState(video));
+    video.addEventListener("pause", () => syncPlaybackState(video));
+    video.addEventListener("ended", () => syncPlaybackState(video));
     video.addEventListener("timeupdate", () => {
+      syncPlaybackState(video);
       const now = Date.now();
       const t = video.currentTime || 0;
       if (window.__PEAR_PLUGINS__) window.__PEAR_PLUGINS__.onTimeUpdate(t, video);
@@ -430,8 +452,10 @@
     });
     video.addEventListener("loadedmetadata", () => {
       scrapeDomSongInfo();
+      syncPlaybackState(video);
       if (window.__PEAR_PLUGINS__) window.__PEAR_PLUGINS__.onVideoAttached(video);
     });
+    syncPlaybackState(video);
     if (window.__PEAR_PLUGINS__) {
       window.__PEAR_PLUGINS__.onVideoAttached(video);
     }
@@ -559,7 +583,16 @@
       location.href = "https://music.youtube.com/search?q=" + encodeURIComponent(String(query || ""));
     },
     navigate(url) {
-      if (url) location.href = String(url);
+      if (!url) return;
+      try {
+        const u = new URL(String(url), location.origin);
+        const allowLocal = typeof __pearAllowLocal !== "undefined" && Boolean(__pearAllowLocal);
+        const isYtm = u.protocol === "https:" && u.hostname.toLowerCase() === "music.youtube.com";
+        const isLocal = allowLocal && (u.protocol === "http:" || u.protocol === "https:") && (u.hostname === "127.0.0.1" || u.hostname === "localhost");
+        if (isYtm || isLocal) {
+          location.href = u.href;
+        }
+      } catch (_) {}
     },
     openSettings() {
       if (window.__PEAR_SETTINGS__ && typeof window.__PEAR_SETTINGS__.open === "function") {
@@ -575,7 +608,7 @@
         window.__PEAR_PLUGINS__.applyConfig(state.bootstrap.config);
       }
       if (window.__PEAR_SETTINGS__ && typeof window.__PEAR_SETTINGS__.refresh === "function") {
-        window.__PEAR_SETTINGS__.refresh();
+        window.__PEAR_SETTINGS__.refresh(state.bootstrap);
       }
     },
     onSponsorBlockSegments(videoId, segments) {
@@ -660,22 +693,46 @@
     }
 
     let domSyncTimer = null;
+    const runDomSync = () => {
+      reportUrlIfChanged();
+      hookVideoElement();
+      scrapeDomSongInfo();
+      syncPlayerControlsState();
+      if (window.__PEAR_PLUGINS__ && typeof window.__PEAR_PLUGINS__.ensureUiAttached === "function") {
+        window.__PEAR_PLUGINS__.ensureUiAttached();
+      }
+    };
     const observer = new MutationObserver(() => {
-      if (domSyncTimer) return;
+      if (document.hidden || domSyncTimer) return;
       domSyncTimer = setTimeout(() => {
         domSyncTimer = null;
-        reportUrlIfChanged();
-        hookVideoElement();
-        scrapeDomSongInfo();
-        syncPlayerControlsState();
-        if (window.__PEAR_PLUGINS__ && typeof window.__PEAR_PLUGINS__.ensureUiAttached === "function") {
-          window.__PEAR_PLUGINS__.ensureUiAttached();
-        }
+        if (!document.hidden) runDomSync();
       }, 150);
     });
-    if (document.body) {
+    if (document.body && !document.hidden) {
       observer.observe(document.body, { childList: true, subtree: true });
     }
+    document.addEventListener("visibilitychange", () => {
+      const hidden = Boolean(document.hidden);
+      if (document.documentElement) {
+        document.documentElement.classList.toggle("pear-hidden", hidden);
+      }
+      if (hidden) {
+        observer.disconnect();
+        if (domSyncTimer) {
+          clearTimeout(domSyncTimer);
+          domSyncTimer = null;
+        }
+      } else {
+        runDomSync();
+        if (document.body) {
+          observer.observe(document.body, { childList: true, subtree: true });
+        }
+      }
+      if (window.__PEAR_PLUGINS__ && typeof window.__PEAR_PLUGINS__.onVisibilityChanged === "function") {
+        window.__PEAR_PLUGINS__.onVisibilityChanged(hidden);
+      }
+    });
 
     document.addEventListener("keydown", (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key === ",") {

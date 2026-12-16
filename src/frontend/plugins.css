@@ -243,9 +243,16 @@ html.pear-album-theme ytmusic-player-bar {
 
 html.pear-perf-mode *,
 html.pear-perf-mode *::before,
-html.pear-perf-mode *::after {
+html.pear-perf-mode *::after,
+html.pear-hidden *,
+html.pear-hidden *::before,
+html.pear-hidden *::after {
   animation-duration: 0.001ms !important;
   transition-duration: 0.001ms !important;
   backdrop-filter: none !important;
   box-shadow: none !important;
+}
+
+html.pear-hidden ytmusic-player-page::before {
+  display: none !important;
 }
