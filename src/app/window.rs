@@ -28,7 +28,7 @@ use crate::ipc::{FrontendMessage, PlayerControlCommand};
 use crate::plugins::proxy::{self, AuthProxyConfig};
 use crate::plugins::shortcuts::{GlobalShortcutsBridge, OsMediaControls, ShortcutsConfig};
 use crate::plugins::{BackendNotification, PluginRuntimeManager};
-use crate::song_info::SharedPlayerState;
+use crate::song_info::{LikeState, QueueItem, RepeatMode, SharedPlayerState, SongInfo, VolumeState};
 
 #[derive(Debug)]
 pub enum UserEvent {
@@ -40,9 +40,37 @@ pub enum UserEvent {
     TrayClick,
     HotKey(GlobalHotKeyEvent),
     ExternalWake(Option<String>),
+    TrySuspendIfIdle(u64),
+    TrimTrayMemory(u64),
     SmokeRunCheck,
     SmokeTimeout,
 }
+
+#[derive(Debug)]
+enum PlayerStateUpdateMsg {
+    Song(Box<SongInfo>),
+    Position(f64),
+    Playback { is_playing: bool, elapsed: Option<f64> },
+    Volume(VolumeState),
+    Queue(Vec<QueueItem>),
+    LikeState(LikeState),
+    Repeat(RepeatMode),
+    Shuffle(bool),
+}
+
+#[derive(Default)]
+struct TrayDietState {
+    is_window_hidden: bool,
+    is_playing: bool,
+    is_webview_suspended: bool,
+    suspend_generation: u64,
+    trim_generation: u64,
+    last_trim_at: Option<std::time::Instant>,
+}
+
+const SUSPEND_DEBOUNCE_SECS: u64 = 7;
+const INITIAL_TRIM_DELAY_SECS: u64 = 3;
+const PERIODIC_TRIM_INTERVAL_SECS: u64 = 300;
 
 const ALLOWED_IN_APP_HOSTS: &[&str] = &[
     "music.youtube.com",
@@ -168,7 +196,326 @@ fn raw_hwnd(_window: &tao::window::Window) -> Option<*mut std::ffi::c_void> {
     None
 }
 
+#[cfg(windows)]
+fn ensure_webview2_runtime_env() {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
+    };
+    use windows::core::PCWSTR;
+
+    if std::env::var_os("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER")
+        .is_some_and(|v| !v.is_empty())
+    {
+        return;
+    }
+
+    let has_reg_pv = |root: HKEY, subkey: &str| -> bool {
+        let subkey_w: Vec<u16> = OsStr::new(subkey).encode_wide().chain(Some(0)).collect();
+        let val_w: Vec<u16> = OsStr::new("pv").encode_wide().chain(Some(0)).collect();
+        let mut buf = [0u16; 64];
+        let mut bytes = (buf.len() * std::mem::size_of::<u16>()) as u32;
+        let status = unsafe {
+            RegGetValueW(
+                root,
+                PCWSTR(subkey_w.as_ptr()),
+                PCWSTR(val_w.as_ptr()),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
+                Some(&mut bytes),
+            )
+        };
+        if status.is_err() {
+            return false;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+        len > 0
+    };
+
+    if has_reg_pv(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+    ) || has_reg_pv(
+        HKEY_CURRENT_USER,
+        r"SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+    ) {
+        return;
+    }
+
+    let mut roots = Vec::new();
+    if let Some(pf86) = std::env::var_os("ProgramFiles(x86)") {
+        roots.push(std::path::PathBuf::from(pf86).join(r"Microsoft\EdgeWebView\Application"));
+    }
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        roots.push(std::path::PathBuf::from(pf).join(r"Microsoft\EdgeWebView\Application"));
+    }
+
+    let mut best: Option<(Vec<u64>, std::path::PathBuf)> = None;
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() || !path.join("msedgewebview2.exe").is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let parts: Vec<u64> = name
+                .to_string_lossy()
+                .split('.')
+                .filter_map(|p| p.parse::<u64>().ok())
+                .collect();
+            if parts.is_empty() {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(b_parts, _)| parts > *b_parts) {
+                best = Some((parts, path));
+            }
+        }
+    }
+
+    if let Some((_, folder)) = best {
+        info!("Using fallback WebView2 runtime folder: {:?}", folder);
+        // SAFETY: Called once during startup before tokio::runtime or worker threads are spawned.
+        unsafe {
+            std::env::set_var("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", &folder);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn resume_webview_if_suspended(webview: &wry::WebView, diet: &mut TrayDietState) {
+    if !diet.is_webview_suspended {
+        return;
+    }
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+    use windows::core::Interface;
+    use wry::WebViewExtWindows;
+
+    if let Ok(wv3) = webview.webview().cast::<ICoreWebView2_3>() {
+        unsafe {
+            if let Err(e) = wv3.Resume() {
+                warn!("WebView2 Resume failed: {}", e);
+            }
+        }
+    }
+    diet.is_webview_suspended = false;
+}
+
+#[cfg(not(windows))]
+fn resume_webview_if_suspended(_webview: &wry::WebView, diet: &mut TrayDietState) {
+    diet.is_webview_suspended = false;
+}
+
+#[cfg(windows)]
+fn try_suspend_webview(webview: &wry::WebView, diet: &mut TrayDietState) {
+    if diet.is_webview_suspended || !diet.is_window_hidden || diet.is_playing {
+        return;
+    }
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+    use webview2_com::TrySuspendCompletedHandler;
+    use windows::core::Interface;
+    use wry::WebViewExtWindows;
+
+    let Ok(wv3) = webview.webview().cast::<ICoreWebView2_3>() else {
+        return;
+    };
+    let handler = TrySuspendCompletedHandler::create(Box::new(|hr, is_suspended| {
+        if let Err(e) = hr {
+            warn!("WebView2 TrySuspend callback error: {}", e);
+        } else if !is_suspended {
+            tracing::debug!("WebView2 TrySuspend declined (is_suspended=false)");
+        } else {
+            tracing::debug!("WebView2 suspended in tray");
+        }
+        Ok(())
+    }));
+    unsafe {
+        if let Err(e) = wv3.TrySuspend(&handler) {
+            warn!("WebView2 TrySuspend call failed: {}", e);
+            return;
+        }
+    }
+    diet.is_webview_suspended = true;
+}
+
+#[cfg(not(windows))]
+fn try_suspend_webview(_webview: &wry::WebView, _diet: &mut TrayDietState) {}
+
+#[cfg(windows)]
+fn collect_webview_pids(webview: &wry::WebView) -> Vec<u32> {
+    use std::collections::HashSet;
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment8;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::core::Interface;
+    use wry::WebViewExtWindows;
+
+    let mut pids = HashSet::new();
+    if let Ok(env8) = webview.environment().cast::<ICoreWebView2Environment8>()
+        && let Ok(collection) = unsafe { env8.GetProcessInfos() }
+    {
+        let mut count = 0u32;
+        if unsafe { collection.Count(&mut count) }.is_ok() {
+            for i in 0..count {
+                if let Ok(info) = unsafe { collection.GetValueAtIndex(i) } {
+                    let mut pid = 0i32;
+                    if unsafe { info.ProcessId(&mut pid) }.is_ok() && pid > 0 {
+                        pids.insert(pid as u32);
+                    }
+                }
+            }
+        }
+    }
+
+    if pids.is_empty() {
+        let mut browser_pid = 0u32;
+        if unsafe { webview.webview().BrowserProcessId(&mut browser_pid) }.is_ok()
+            && browser_pid != 0
+        {
+            pids.insert(browser_pid);
+            let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+            if let Ok(snap) = snap {
+                let mut rows = Vec::new();
+                let mut entry = PROCESSENTRY32W {
+                    dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                    ..Default::default()
+                };
+                if unsafe { Process32FirstW(snap, &mut entry) }.is_ok() {
+                    loop {
+                        rows.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                        if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
+                            break;
+                        }
+                    }
+                }
+                unsafe {
+                    let _ = CloseHandle(snap);
+                }
+                let mut added = true;
+                while added {
+                    added = false;
+                    for &(pid, ppid) in &rows {
+                        if pids.contains(&ppid) && pids.insert(pid) {
+                            added = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pids.into_iter().collect()
+}
+
+#[cfg(windows)]
+fn trim_process_working_sets(pids: Vec<u32>) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+    };
+
+    unsafe {
+        let _ = K32EmptyWorkingSet(GetCurrentProcess());
+    }
+    for pid in pids {
+        unsafe {
+            if let Ok(handle) = OpenProcess(
+                PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                pid,
+            ) {
+                let _ = K32EmptyWorkingSet(handle);
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+}
+
+fn schedule_suspend_if_idle(diet: &mut TrayDietState, proxy: &EventLoopProxy<UserEvent>) {
+    diet.suspend_generation = diet.suspend_generation.wrapping_add(1);
+    let generation = diet.suspend_generation;
+    let p = proxy.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(SUSPEND_DEBOUNCE_SECS)).await;
+        let _ = p.send_event(UserEvent::TrySuspendIfIdle(generation));
+    });
+}
+
+fn schedule_tray_trim(
+    diet: &mut TrayDietState,
+    proxy: &EventLoopProxy<UserEvent>,
+    delay_secs: u64,
+) {
+    diet.trim_generation = diet.trim_generation.wrapping_add(1);
+    let generation = diet.trim_generation;
+    let p = proxy.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+        let _ = p.send_event(UserEvent::TrimTrayMemory(generation));
+    });
+}
+
+fn set_window_and_webview_visible(
+    window: &tao::window::Window,
+    webview: &wry::WebView,
+    visible: bool,
+    diet: &mut TrayDietState,
+    proxy: &EventLoopProxy<UserEvent>,
+) {
+    if visible {
+        diet.suspend_generation = diet.suspend_generation.wrapping_add(1);
+        diet.trim_generation = diet.trim_generation.wrapping_add(1);
+        resume_webview_if_suspended(webview, diet);
+        #[cfg(windows)]
+        {
+            use wry::{MemoryUsageLevel, WebViewExtWindows};
+            let _ = webview.set_memory_usage_level(MemoryUsageLevel::Normal);
+        }
+        if window.is_minimized() {
+            window.set_minimized(false);
+        }
+        window.set_visible(true);
+        let _ = webview.set_visible(true);
+        window.set_focus();
+        diet.is_window_hidden = false;
+    } else {
+        let _ = webview.set_visible(false);
+        #[cfg(windows)]
+        {
+            use wry::{MemoryUsageLevel, WebViewExtWindows};
+            let _ = webview.set_memory_usage_level(MemoryUsageLevel::Low);
+        }
+        window.set_visible(false);
+        diet.is_window_hidden = true;
+        if diet.is_playing {
+            schedule_tray_trim(diet, proxy, INITIAL_TRIM_DELAY_SECS);
+        } else {
+            schedule_suspend_if_idle(diet, proxy);
+        }
+    }
+}
+
+fn eval_script_resuming(
+    webview: &wry::WebView,
+    js: &str,
+    diet: &mut TrayDietState,
+) {
+    resume_webview_if_suspended(webview, diet);
+    let _ = webview.evaluate_script(js);
+}
+
 pub fn run(args: CliArgs) -> i32 {
+    #[cfg(windows)]
+    ensure_webview2_runtime_env();
+
     let config_store = match &args.config_dir {
         Some(dir) => ConfigStore::load_from_dir(dir),
         None => ConfigStore::load_default(),
@@ -177,6 +524,9 @@ pub fn run(args: CliArgs) -> i32 {
     let startup_url = cfg.effective_startup_url(args.url.as_deref());
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(4)
+        .thread_name("pear-rt")
         .enable_all()
         .build()
     {
@@ -191,6 +541,30 @@ pub fn run(args: CliArgs) -> i32 {
     let player = SharedPlayerState::new();
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<PlayerControlCommand>(256);
     let (notify_tx, mut notify_rx) = mpsc::channel::<BackendNotification>(256);
+    let (state_tx, mut state_rx) = mpsc::channel::<PlayerStateUpdateMsg>(256);
+
+    {
+        let p = player.clone();
+        tokio::spawn(async move {
+            while let Some(msg) = state_rx.recv().await {
+                match msg {
+                    PlayerStateUpdateMsg::Song(song) => {
+                        let _ = p.update_song(*song).await;
+                    }
+                    PlayerStateUpdateMsg::Position(elapsed) => p.update_position(elapsed).await,
+                    PlayerStateUpdateMsg::Playback {
+                        is_playing,
+                        elapsed,
+                    } => p.update_playback(is_playing, elapsed).await,
+                    PlayerStateUpdateMsg::Volume(vol) => p.update_volume(vol).await,
+                    PlayerStateUpdateMsg::Queue(items) => p.update_queue(items).await,
+                    PlayerStateUpdateMsg::LikeState(st) => p.update_like_state(st).await,
+                    PlayerStateUpdateMsg::Repeat(mode) => p.update_repeat(mode).await,
+                    PlayerStateUpdateMsg::Shuffle(shuf) => p.update_shuffle(shuf).await,
+                }
+            }
+        });
+    }
 
     let allow_local_and_about = args.smoke_test || args.url.is_some();
     let plugin_mgr = PluginRuntimeManager::new(
@@ -304,11 +678,12 @@ pub fn run(args: CliArgs) -> i32 {
 
     let init_width = cfg.window_size.width.max(480);
     let init_height = cfg.window_size.height.max(360);
+    let start_visible = !args.smoke_test && (cfg.options.app_visible || !cfg.options.tray);
     let mut win_builder = WindowBuilder::new()
         .with_title(window_title)
         .with_inner_size(LogicalSize::new(init_width, init_height))
         .with_always_on_top(cfg.options.always_on_top)
-        .with_visible(!args.smoke_test && (cfg.options.app_visible || !cfg.options.tray));
+        .with_visible(start_visible);
 
     let has_saved_pos = !(cfg.window_position.x == -1 && cfg.window_position.y == -1);
     if has_saved_pos
@@ -378,8 +753,10 @@ pub fn run(args: CliArgs) -> i32 {
     let init_script = frontend::build_initialization_script(&cfg, &themes);
 
     let mut web_context = WebContext::new(Some(config_store.webview_data_dir()));
+    let wv_visible = !args.smoke_test && (start_visible || tray.is_none());
     let mut wv_builder = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_url(&startup_url)
+        .with_visible(wv_visible)
         .with_devtools(args.devtools)
         .with_autoplay(true)
         .with_initialization_script(&init_script);
@@ -411,10 +788,18 @@ pub fn run(args: CliArgs) -> i32 {
     {
         use wry::{ProxyConfig, WebViewBuilderExtWindows};
         let mut browser_args = String::from(
-            "--autoplay-policy=no-user-gesture-required --disable-features=HardwareMediaKeyHandling,msWebOOUI,msPdfOOUI,msSmartScreenProtection",
+            "--autoplay-policy=no-user-gesture-required \
+             --disable-features=HardwareMediaKeyHandling,msWebOOUI,msPdfOOUI,msSmartScreenProtection,SpareRendererForSitePerProcess,BackForwardCache,Prerender2,MediaRouter,Translate,OptimizationHints \
+             --disable-background-networking \
+             --disable-component-update \
+             --disable-domain-reliability \
+             --disable-breakpad \
+             --renderer-process-limit=2 \
+             --disk-cache-size=67108864 \
+             --media-cache-size=33554432",
         );
         if cfg.options.disable_hardware_acceleration {
-            browser_args.push_str(" --disable-gpu");
+            browser_args.push_str(" --disable-gpu --disable-gpu-compositing");
         }
         if let Some(wry_proxy) = &parsed_proxy {
             match wry_proxy {
@@ -488,8 +873,20 @@ pub fn run(args: CliArgs) -> i32 {
 
     let mut api_bound_addr: Option<SocketAddr> = None;
     let mut smoke_triggered = false;
-    let mut last_geometry_save = std::time::Instant::now() - Duration::from_secs(5);
+    let mut last_geometry_save: Option<std::time::Instant> = None;
     let mut geometry_dirty = false;
+    let mut diet = TrayDietState {
+        is_window_hidden: !wv_visible,
+        ..Default::default()
+    };
+    if diet.is_window_hidden && !args.smoke_test {
+        #[cfg(windows)]
+        {
+            use wry::{MemoryUsageLevel, WebViewExtWindows};
+            let _ = webview.set_memory_usage_level(MemoryUsageLevel::Low);
+        }
+        schedule_suspend_if_idle(&mut diet, &proxy);
+    }
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -499,7 +896,14 @@ pub fn run(args: CliArgs) -> i32 {
                 WindowEvent::CloseRequested => {
                     let cur_cfg = config_store.get();
                     if cur_cfg.options.tray && tray.is_some() && !args.smoke_test {
-                        window.set_visible(false);
+                        save_window_geometry(&window, &config_store);
+                        set_window_and_webview_visible(
+                            &window,
+                            &webview,
+                            false,
+                            &mut diet,
+                            &proxy,
+                        );
                     } else {
                         save_window_geometry(&window, &config_store);
                         drop(instance_guard.take());
@@ -508,9 +912,10 @@ pub fn run(args: CliArgs) -> i32 {
                 }
                 WindowEvent::Resized(_) | WindowEvent::Moved(_) if !args.smoke_test => {
                     geometry_dirty = true;
-                    if last_geometry_save.elapsed() >= Duration::from_millis(500) {
+                    if last_geometry_save.is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+                    {
                         save_window_geometry(&window, &config_store);
-                        last_geometry_save = std::time::Instant::now();
+                        last_geometry_save = Some(std::time::Instant::now());
                         geometry_dirty = false;
                     }
                 }
@@ -525,7 +930,7 @@ pub fn run(args: CliArgs) -> i32 {
                             &window,
                             &webview,
                             &config_store,
-                            &player,
+                            &state_tx,
                             &plugin_mgr,
                             &menu_bar,
                             &mut tray,
@@ -533,6 +938,7 @@ pub fn run(args: CliArgs) -> i32 {
                             &mut media_controls,
                             &cmd_tx,
                             &proxy,
+                            &mut diet,
                             args.smoke_test,
                             &mut smoke_triggered,
                             api_bound_addr,
@@ -543,7 +949,7 @@ pub fn run(args: CliArgs) -> i32 {
                 },
 
                 UserEvent::Control(cmd) => {
-                    handle_control_cmd(cmd, &window, &webview, &config_store);
+                    handle_control_cmd(cmd, &window, &webview, &config_store, &mut diet);
                 }
 
                 UserEvent::BackendNotify(notif) => match notif {
@@ -553,21 +959,21 @@ pub fn run(args: CliArgs) -> i32 {
                         let js = format!(
                             "if (window.__PEAR_CONTROL__) window.__PEAR_CONTROL__.onSponsorBlockSegments({vid_js}, {seg_js});"
                         );
-                        let _ = webview.evaluate_script(&js);
+                        eval_script_resuming(&webview, &js, &mut diet);
                     }
                     BackendNotification::LyricsLoaded(res) => {
                         let res_js = serde_json::to_string(&res).unwrap_or_else(|_| "null".into());
                         let js = format!(
                             "if (window.__PEAR_CONTROL__) window.__PEAR_CONTROL__.onLyricsResult({res_js});"
                         );
-                        let _ = webview.evaluate_script(&js);
+                        eval_script_resuming(&webview, &js, &mut diet);
                     }
                     BackendNotification::DownloadFinished { ok, message } => {
                         let msg_js = serde_json::to_string(&message).unwrap_or_else(|_| "\"\"".into());
                         let js = format!(
                             "if (window.__PEAR_CONTROL__) window.__PEAR_CONTROL__.onDownloadFinished({ok}, {msg_js});"
                         );
-                        let _ = webview.evaluate_script(&js);
+                        eval_script_resuming(&webview, &js, &mut diet);
                     }
                     BackendNotification::ApiServerBound(addr) => {
                         api_bound_addr = addr;
@@ -592,6 +998,7 @@ pub fn run(args: CliArgs) -> i32 {
                                 &mut shortcuts_bridge,
                                 &mut media_controls,
                                 &cmd_tx,
+                                &mut diet,
                             );
                         }
                     }
@@ -608,6 +1015,7 @@ pub fn run(args: CliArgs) -> i32 {
                                     &window,
                                     &webview,
                                     &config_store,
+                                    &mut diet,
                                 );
                             }
                             TrayAction::Previous => {
@@ -616,6 +1024,7 @@ pub fn run(args: CliArgs) -> i32 {
                                     &window,
                                     &webview,
                                     &config_store,
+                                    &mut diet,
                                 );
                             }
                             TrayAction::Next => {
@@ -624,23 +1033,36 @@ pub fn run(args: CliArgs) -> i32 {
                                     &window,
                                     &webview,
                                     &config_store,
+                                    &mut diet,
                                 );
                             }
                             TrayAction::ShowHide => {
-                                let vis = window.is_visible();
-                                window.set_visible(!vis);
-                                if !vis {
-                                    window.set_focus();
+                                let show = !(window.is_visible() && !window.is_minimized());
+                                if !show {
+                                    save_window_geometry(&window, &config_store);
                                 }
+                                set_window_and_webview_visible(
+                                    &window,
+                                    &webview,
+                                    show,
+                                    &mut diet,
+                                    &proxy,
+                                );
                             }
                             TrayAction::Settings => {
-                                window.set_visible(true);
-                                window.set_focus();
+                                set_window_and_webview_visible(
+                                    &window,
+                                    &webview,
+                                    true,
+                                    &mut diet,
+                                    &proxy,
+                                );
                                 handle_control_cmd(
                                     PlayerControlCommand::OpenSettings,
                                     &window,
                                     &webview,
                                     &config_store,
+                                    &mut diet,
                                 );
                             }
                             TrayAction::Quit => {
@@ -660,25 +1082,37 @@ pub fn run(args: CliArgs) -> i32 {
                             &window,
                             &webview,
                             &config_store,
+                            &mut diet,
                         );
                     } else {
-                        let vis = window.is_visible();
-                        window.set_visible(!vis);
-                        if !vis {
-                            window.set_focus();
+                        let show = !(window.is_visible() && !window.is_minimized());
+                        if !show {
+                            save_window_geometry(&window, &config_store);
                         }
+                        set_window_and_webview_visible(
+                            &window,
+                            &webview,
+                            show,
+                            &mut diet,
+                            &proxy,
+                        );
                     }
                 }
 
                 UserEvent::HotKey(hk_ev) => {
                     if let Some(cmd) = shortcuts_bridge.command_for_event(&hk_ev) {
-                        handle_control_cmd(cmd, &window, &webview, &config_store);
+                        handle_control_cmd(cmd, &window, &webview, &config_store, &mut diet);
                     }
                 }
 
                 UserEvent::ExternalWake(url_opt) => {
-                    window.set_visible(true);
-                    window.set_focus();
+                    set_window_and_webview_visible(
+                        &window,
+                        &webview,
+                        true,
+                        &mut diet,
+                        &proxy,
+                    );
                     if let Some(raw_url) = url_opt {
                         let normalized = crate::config::normalize_ytm_url(&raw_url);
                         if is_ytm_url(&normalized) {
@@ -687,14 +1121,49 @@ pub fn run(args: CliArgs) -> i32 {
                                 &window,
                                 &webview,
                                 &config_store,
+                                &mut diet,
                             );
+                        }
+                    }
+                }
+
+                UserEvent::TrySuspendIfIdle(generation) => {
+                    if generation == diet.suspend_generation
+                        && diet.is_window_hidden
+                        && !diet.is_playing
+                        && !diet.is_webview_suspended
+                    {
+                        try_suspend_webview(&webview, &mut diet);
+                    }
+                }
+
+                UserEvent::TrimTrayMemory(generation) => {
+                    if generation == diet.trim_generation
+                        && diet.is_window_hidden
+                        && !diet.is_webview_suspended
+                    {
+                        let due = diet.last_trim_at.is_none_or(|t| {
+                            t.elapsed() >= Duration::from_secs(PERIODIC_TRIM_INTERVAL_SECS)
+                        });
+                        if due {
+                            diet.last_trim_at = Some(std::time::Instant::now());
+                            #[cfg(windows)]
+                            {
+                                let pids = collect_webview_pids(&webview);
+                                tokio::task::spawn_blocking(move || {
+                                    trim_process_working_sets(pids);
+                                });
+                            }
+                        }
+                        if diet.is_playing {
+                            schedule_tray_trim(&mut diet, &proxy, PERIODIC_TRIM_INTERVAL_SECS);
                         }
                     }
                 }
 
                 UserEvent::SmokeRunCheck => {
                     if let Some(js) = PlayerControlCommand::RunSmokeCheck.to_js() {
-                        let _ = webview.evaluate_script(&js);
+                        eval_script_resuming(&webview, &js, &mut diet);
                     }
                 }
 
@@ -705,10 +1174,12 @@ pub fn run(args: CliArgs) -> i32 {
             },
 
             Event::MainEventsCleared
-                if geometry_dirty && last_geometry_save.elapsed() >= Duration::from_millis(500) =>
+                if geometry_dirty
+                    && last_geometry_save
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) =>
             {
                 save_window_geometry(&window, &config_store);
-                last_geometry_save = std::time::Instant::now();
+                last_geometry_save = Some(std::time::Instant::now());
                 geometry_dirty = false;
             }
 
@@ -723,7 +1194,7 @@ fn handle_frontend_message(
     window: &tao::window::Window,
     webview: &wry::WebView,
     config_store: &ConfigStore,
-    player: &SharedPlayerState,
+    state_tx: &mpsc::Sender<PlayerStateUpdateMsg>,
     plugin_mgr: &Arc<PluginRuntimeManager>,
     menu_bar: &AppMenuBar,
     tray: &mut Option<AppTray>,
@@ -731,6 +1202,7 @@ fn handle_frontend_message(
     media_controls: &mut Option<OsMediaControls>,
     cmd_tx: &mpsc::Sender<PlayerControlCommand>,
     proxy: &EventLoopProxy<UserEvent>,
+    diet: &mut TrayDietState,
     smoke_test: bool,
     smoke_triggered: &mut bool,
     api_bound_addr: Option<SocketAddr>,
@@ -763,6 +1235,15 @@ fn handle_frontend_message(
         FrontendMessage::SongInfoUpdate { mut song } => {
             song.title = crate::song_info::cleanup_name(&song.title);
             song.artist = crate::song_info::cleanup_name(&song.artist);
+            if let Some(is_paused) = song.is_paused {
+                diet.is_playing = !is_paused;
+                if diet.is_playing {
+                    diet.suspend_generation = diet.suspend_generation.wrapping_add(1);
+                    resume_webview_if_suspended(webview, diet);
+                } else if diet.is_window_hidden && !smoke_test {
+                    schedule_suspend_if_idle(diet, proxy);
+                }
+            }
             if let Some(mc) = media_controls.as_mut() {
                 mc.update_song(&song);
             }
@@ -774,58 +1255,47 @@ fn handle_frontend_message(
             if !song.title.is_empty() {
                 window.set_title(&format!("{} — {}", song.title, title_base));
             }
-            let p = player.clone();
-            tokio::spawn(async move {
-                p.update_song(song).await;
-            });
+            let _ = state_tx.try_send(PlayerStateUpdateMsg::Song(Box::new(song)));
         }
         FrontendMessage::TimeUpdate { elapsed } => {
-            let p = player.clone();
-            tokio::spawn(async move {
-                p.update_position(elapsed).await;
-            });
+            let _ = state_tx.try_send(PlayerStateUpdateMsg::Position(elapsed));
         }
         FrontendMessage::PlaybackStateUpdate { is_playing, elapsed } => {
+            diet.is_playing = is_playing;
+            if is_playing {
+                diet.suspend_generation = diet.suspend_generation.wrapping_add(1);
+                resume_webview_if_suspended(webview, diet);
+                if diet.is_window_hidden && !smoke_test {
+                    schedule_tray_trim(diet, proxy, INITIAL_TRIM_DELAY_SECS);
+                }
+            } else if diet.is_window_hidden && !smoke_test {
+                schedule_suspend_if_idle(diet, proxy);
+            }
             if let Some(mc) = media_controls.as_mut() {
                 mc.update_playback(is_playing, elapsed.unwrap_or(0.0));
             }
-            let p = player.clone();
-            tokio::spawn(async move {
-                p.update_playback(is_playing, elapsed).await;
+            let _ = state_tx.try_send(PlayerStateUpdateMsg::Playback {
+                is_playing,
+                elapsed,
             });
         }
         FrontendMessage::VolumeUpdate { volume } => {
-            let p = player.clone();
-            tokio::spawn(async move {
-                p.update_volume(volume).await;
-            });
+            let _ = state_tx.try_send(PlayerStateUpdateMsg::Volume(volume));
         }
         FrontendMessage::QueueUpdate { items } => {
-            let p = player.clone();
-            tokio::spawn(async move {
-                p.update_queue(items).await;
-            });
+            let _ = state_tx.try_send(PlayerStateUpdateMsg::Queue(items));
         }
         FrontendMessage::LikeStateUpdate { state } => {
-            let p = player.clone();
-            tokio::spawn(async move {
-                p.update_like_state(state).await;
-            });
+            let _ = state_tx.try_send(PlayerStateUpdateMsg::LikeState(state));
         }
         FrontendMessage::RepeatModeUpdate { mode } => {
-            let p = player.clone();
-            tokio::spawn(async move {
-                p.update_repeat(mode).await;
-            });
+            let _ = state_tx.try_send(PlayerStateUpdateMsg::Repeat(mode));
         }
         FrontendMessage::ShuffleUpdate { shuffle } => {
-            let p = player.clone();
-            tokio::spawn(async move {
-                p.update_shuffle(shuffle).await;
-            });
+            let _ = state_tx.try_send(PlayerStateUpdateMsg::Shuffle(shuffle));
         }
         FrontendMessage::RequestInitState => {
-            sync_frontend_config(webview, config_store);
+            sync_frontend_config(webview, config_store, diet);
         }
         FrontendMessage::SetAppOption { key, value } => {
             if config_store.set_option_value(&key, &value) {
@@ -836,6 +1306,7 @@ fn handle_frontend_message(
                     config_store,
                     menu_bar,
                     tray,
+                    diet,
                 );
             }
         }
@@ -851,6 +1322,7 @@ fn handle_frontend_message(
                 shortcuts_bridge,
                 media_controls,
                 cmd_tx,
+                diet,
             );
         }
         FrontendMessage::UpdatePluginConfig { plugin_id, patch } => {
@@ -865,14 +1337,15 @@ fn handle_frontend_message(
                 shortcuts_bridge,
                 media_controls,
                 cmd_tx,
+                diet,
             );
         }
         FrontendMessage::AddThemeFile => {
-            pick_and_add_theme(webview, config_store);
+            pick_and_add_theme(webview, config_store, diet);
         }
         FrontendMessage::RemoveThemeFile { path } => {
             config_store.update(|c| c.options.themes.retain(|t| t != &path));
-            sync_frontend_config(webview, config_store);
+            sync_frontend_config(webview, config_store, diet);
         }
         FrontendMessage::OpenExternal { url } => {
             if is_safe_external_url(&url) {
@@ -941,10 +1414,11 @@ fn on_plugin_config_changed(
     shortcuts_bridge: &mut GlobalShortcutsBridge,
     media_controls: &mut Option<OsMediaControls>,
     cmd_tx: &mpsc::Sender<PlayerControlCommand>,
+    diet: &mut TrayDietState,
 ) {
     let cfg = config_store.get();
     menu_bar.sync_checks(&cfg);
-    sync_frontend_config(webview, config_store);
+    sync_frontend_config(webview, config_store, diet);
     plugin_mgr.notify_config_changed();
 
     if plugin_id == "api-server" {
@@ -973,6 +1447,7 @@ fn apply_runtime_options(
     config_store: &ConfigStore,
     menu_bar: &AppMenuBar,
     tray: &mut Option<AppTray>,
+    diet: &mut TrayDietState,
 ) {
     let cfg = config_store.get();
     menu_bar.sync_checks(&cfg);
@@ -1000,7 +1475,7 @@ fn apply_runtime_options(
         }
         _ => {}
     }
-    sync_frontend_config(webview, config_store);
+    sync_frontend_config(webview, config_store, diet);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1015,6 +1490,7 @@ fn handle_menu_action(
     shortcuts_bridge: &mut GlobalShortcutsBridge,
     media_controls: &mut Option<OsMediaControls>,
     cmd_tx: &mpsc::Sender<PlayerControlCommand>,
+    diet: &mut TrayDietState,
 ) {
     match action {
         MenuAction::OpenSettings => {
@@ -1023,6 +1499,7 @@ fn handle_menu_action(
                 window,
                 webview,
                 config_store,
+                diet,
             );
         }
         MenuAction::TogglePlugin(id) => {
@@ -1042,6 +1519,7 @@ fn handle_menu_action(
                 shortcuts_bridge,
                 media_controls,
                 cmd_tx,
+                diet,
             );
         }
         MenuAction::ToggleOption(key) => {
@@ -1056,16 +1534,16 @@ fn handle_menu_action(
                 _ => false,
             };
             config_store.set_option_value(key, &serde_json::Value::Bool(!cur_val));
-            apply_runtime_options(key, window, webview, config_store, menu_bar, tray);
+            apply_runtime_options(key, window, webview, config_store, menu_bar, tray, diet);
         }
-        MenuAction::AddTheme => pick_and_add_theme(webview, config_store),
+        MenuAction::AddTheme => pick_and_add_theme(webview, config_store, diet),
         MenuAction::Reload => {
-            let _ = webview.evaluate_script("location.reload();");
+            eval_script_resuming(webview, "location.reload();", diet);
         }
         MenuAction::ToggleDevTools => {
-            if webview.is_devtools_open() {
-                webview.close_devtools();
-            } else {
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            {
+                resume_webview_if_suspended(webview, diet);
                 webview.open_devtools();
             }
         }
@@ -1078,7 +1556,13 @@ fn handle_menu_action(
             });
         }
         MenuAction::GoBack => {
-            handle_control_cmd(PlayerControlCommand::GoBack, window, webview, config_store);
+            handle_control_cmd(
+                PlayerControlCommand::GoBack,
+                window,
+                webview,
+                config_store,
+                diet,
+            );
         }
         MenuAction::GoForward => {
             handle_control_cmd(
@@ -1086,6 +1570,7 @@ fn handle_menu_action(
                 window,
                 webview,
                 config_store,
+                diet,
             );
         }
         MenuAction::GoHome => {
@@ -1094,6 +1579,7 @@ fn handle_menu_action(
                 window,
                 webview,
                 config_store,
+                diet,
             );
         }
         MenuAction::About => {
@@ -1103,7 +1589,11 @@ fn handle_menu_action(
     }
 }
 
-fn pick_and_add_theme(webview: &wry::WebView, config_store: &ConfigStore) {
+fn pick_and_add_theme(
+    webview: &wry::WebView,
+    config_store: &ConfigStore,
+    diet: &mut TrayDietState,
+) {
     if let Some(path) = rfd::FileDialog::new()
         .add_filter("CSS Theme", &["css"])
         .pick_file()
@@ -1114,15 +1604,19 @@ fn pick_and_add_theme(webview: &wry::WebView, config_store: &ConfigStore) {
                 c.options.themes.push(p);
             }
         });
-        sync_frontend_config(webview, config_store);
+        sync_frontend_config(webview, config_store, diet);
     }
 }
 
-fn sync_frontend_config(webview: &wry::WebView, config_store: &ConfigStore) {
+fn sync_frontend_config(
+    webview: &wry::WebView,
+    config_store: &ConfigStore,
+    diet: &mut TrayDietState,
+) {
     let cfg = config_store.get();
     let themes = config_store.load_theme_css();
     let js = frontend::build_sync_state_js(&cfg, &themes);
-    let _ = webview.evaluate_script(&js);
+    eval_script_resuming(webview, &js, diet);
 }
 
 fn handle_control_cmd(
@@ -1130,10 +1624,11 @@ fn handle_control_cmd(
     window: &tao::window::Window,
     webview: &wry::WebView,
     config_store: &ConfigStore,
+    diet: &mut TrayDietState,
 ) {
     match &cmd {
         PlayerControlCommand::Reload | PlayerControlCommand::ForceReload => {
-            let _ = webview.evaluate_script("location.reload();");
+            eval_script_resuming(webview, "location.reload();", diet);
         }
         PlayerControlCommand::SetFullscreen(fs) => {
             window.set_fullscreen(if *fs {
@@ -1142,15 +1637,15 @@ fn handle_control_cmd(
                 None
             });
             if let Some(js) = cmd.to_js() {
-                let _ = webview.evaluate_script(&js);
+                eval_script_resuming(webview, &js, diet);
             }
         }
         PlayerControlCommand::SyncConfig | PlayerControlCommand::InjectThemes => {
-            sync_frontend_config(webview, config_store);
+            sync_frontend_config(webview, config_store, diet);
         }
         _ => {
             if let Some(js) = cmd.to_js() {
-                let _ = webview.evaluate_script(&js);
+                eval_script_resuming(webview, &js, diet);
             }
         }
     }

@@ -2259,7 +2259,6 @@ dependencies = [
  "md5",
  "muda",
  "open",
- "raw-window-handle",
  "reqwest",
  "rfd",
  "serde",
@@ -2275,6 +2274,7 @@ dependencies = [
  "tracing-subscriber",
  "tray-icon",
  "url",
+ "webview2-com",
  "windows",
  "wry",
 ]
