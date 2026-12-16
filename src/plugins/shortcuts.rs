@@ -222,6 +222,11 @@ impl OsMediaControls {
         hwnd: Option<*mut std::ffi::c_void>,
         cmd_tx: mpsc::Sender<PlayerControlCommand>,
     ) -> Self {
+        #[cfg(windows)]
+        if hwnd.is_none() {
+            warn!("OS MediaControls skipped: missing HWND on Windows");
+            return Self { controls: None };
+        }
         let config = PlatformConfig {
             dbus_name: "pear_desktop_rs",
             display_name: "Pear Desktop",
