@@ -7,7 +7,7 @@
 
 Native Rust rewrite of [pear-devs/pear-desktop](https://github.com/pear-devs/pear-desktop): a lightweight YouTube Music desktop client built on native OS WebViews (`tao` + `wry`) with 38 built-in plugins, custom CSS themes, an async HTTP/WebSocket remote control API, Discord Rich Presence, Last.fm/ListenBrainz scrobbling, SponsorBlock, synced lyrics, and OS media controls.
 
-> **Early Release Notice:** `pear-desktop-rs` is under active development (`v0.1.0`). Bugs or layout breakages can happen, especially when YouTube Music updates its web UI. If something breaks, please [open an issue](https://github.com/YaPrivetik/pear-desktop-rs/issues) with reproduction steps.
+> **Early Release Notice:** `pear-desktop-rs` is under active development (`v0.2.0`). Bugs or layout breakages can happen, especially when YouTube Music updates its web UI. If something breaks, please [open an issue](https://github.com/YaPrivetik/pear-desktop-rs/issues) with reproduction steps.
 
 ## Quick Download
 
@@ -22,7 +22,7 @@ No Rust toolchain is required to try the app on Windows 10/11:
 |---|---|---|
 | **Core Stack** | Electron (Node.js + bundled Chromium) | Rust (`tao` + `wry` + `tokio` + `axum`) |
 | **WebView Engine** | Bundled Chromium | OS native WebView (Edge WebView2 on Windows) |
-| **Executable Size** | Bundled Electron runtime | Single `4.99 MB` binary (`v0.1.0` x86_64) |
+| **Executable Size** | Bundled Electron runtime | Single `5.12 MB` binary (`v0.2.0` x86_64) |
 | **Backend & Plugins** | JavaScript / TypeScript in Node.js | Native async Rust (`tokio`) + 38 built-in plugins |
 | **Audio DSP Overhead** | Depends on plugin scripts | Lazy `AudioContext` (initialized only when EQ/Compressor/Visualizer/Skip-Silences are enabled) |
 | **Remote API (`26538`)** | Fastify / Node.js | `axum` HTTP + WebSocket with `--api-only` headless mode |
@@ -31,27 +31,28 @@ No Rust toolchain is required to try the app on Windows 10/11:
 
 ## Benchmarks & Resource Usage (Measured)
 
-> **Test Environment:** Windows 11 Pro, AMD Ryzen 5 5500 (12 logical threads), 16 GB RAM, NVIDIA GeForce GTX 1070, `pear-desktop-rs v0.1.0` (`--release`, `4.99 MB` binary).
+> **Test Environment:** Windows 11 Pro, AMD Ryzen 5 5500 (12 logical threads), 16 GB RAM, NVIDIA GeForce GTX 1070, `pear-desktop-rs v0.2.0` (`--release`, `5.12 MB` binary).
 > Original Electron `Pear Desktop` was not installed on this machine, so no synthetic numbers are claimed for it; the resource table below reports real measurements of `pear-desktop-rs` split into the native Rust host and the OS Edge WebView2 child processes.
 
 ### 1. Runtime Resource Footprint (CPU, RAM, GPU)
 
-| Scenario | Processes | Rust Host RAM (WS / Private) | WebView2 RAM (WS / Private) | Total RAM (WS / Private) | CPU Usage | GPU Memory (Dedicated / Shared) | GPU Util |
-|---|---|---|---|---|---|---|---|
-| **Headless `--api-only`** (no GUI/WebView2) | `1` | `10.86 MB` / `4.62 MB` | `0 MB` | `10.86 MB` / `4.62 MB` | `0.00%` idle (`62.5 ms` total CPU for 1,000 reqs) | `0 MB` | `0%` |
-| **GUI + WebView2 (`about:blank`)** | `7` (`1` Rust + `6` WebView2) | `32.30 MB` / `7.96 MB` | `298.51 MB` / `166.77 MB` | `330.81 MB` / `174.73 MB` | `0.00%` | `26.72 MB` / `1.89 MB` | `0.00%` |
-| **GUI + Live `music.youtube.com`** (10s after launch) | `8` (`1` Rust + `7` WebView2) | `32.59 MB` / `8.21 MB` | `616.77 MB` / `478.38 MB` | `649.36 MB` / `486.59 MB` | `0.04%` (`0.00%` Rust + `0.04%` WebView2) | `97.04 MB` / `12.91 MB` | `0.00%` |
+| Scenario | Processes | Rust Host RAM (WS / Private) | WebView2 RAM (WS / Private) | Total RAM (WS / Private) | CPU Usage | GPU Memory (Dedicated / Shared) |
+|---|---|---|---|---|---|---|
+| **Headless `--api-only`** (no GUI/WebView2) | `1` | `10.89 MB` / `4.27 MB` | `0 MB` | `10.89 MB` / `4.27 MB` | `0.00%` idle | `0 MB` |
+| **GUI + Live `music.youtube.com` (Active)** | `8` (`1` Rust + `7` WebView2) | `44.62 MB` / `9.80 MB` | `650.82 MB` / `460.23 MB` | `695.44 MB` / `470.03 MB` | `1.00%` (`0%` Rust + `1%` WebView2) | `50.47 MB` / `17.30 MB` |
+| **GUI + Live `music.youtube.com` (Tray Playing)** | `8` (`1` Rust + `7` WebView2) | `3.54 MB` / `9.84 MB` | `108.87 MB` / `441.66 MB` | `112.41 MB` / `451.50 MB` | `0.00%` | `40.24 MB` / `16.02 MB` |
+| **GUI + Live `music.youtube.com` (Tray Paused / `TrySuspend`)** | `8` (`1` Rust + `7` WebView2) | `8.25 MB` / `9.64 MB` | `196.01 MB` / `333.57 MB` | `204.26 MB` / `343.21 MB` | `0.00%` | `40.24 MB` / `16.02 MB` |
+| **GUI + `disableHardwareAcceleration` (Low-VRAM)** | `8` (`1` Rust + `7` WebView2) | `44.21 MB` / `9.62 MB` | `587.38 MB` / `334.90 MB` | `631.59 MB` / `344.52 MB` | `0.00%` | `0 MB` / `0 MB` |
 
-Key takeaway from measurements: the native Rust host adds only **~8.2 MB private RAM** and **~0.00% idle CPU** even with live YouTube Music loaded; the remaining memory and VRAM belong to the Edge WebView2 Chromium/DOM renderer.
+Key takeaway from measurements: the native Rust host uses **~9.8 MB private RAM** and **~0% idle CPU**, while tray optimizations (`MemoryUsageLevel::Low`, throttled `K32EmptyWorkingSet`, and `ICoreWebView2_3::TrySuspend` when paused) cut total Working Set down to **112 MB** while playing in tray and **204 MB** when paused in tray.
 
 ### 2. Startup & Headless API Throughput (`--release`)
 
 | Benchmark | Measured Result | Notes |
 |---|---|---|
-| **Cold GUI + WebView2 + 38-plugin smoke test** (`--smoke-test --url about:blank`) | `~215 ms` | Window creation + WebView2 init + bridge/settings verification + IPC exit |
-| **Headless `--api-only` cold bind** | `96 ms` | Time from process spawn to first `200 OK` on `GET /api/v1/health` |
-| **REST API sequential throughput** (`1,000` × `GET /api/v1/health`) | `1,270.1 req/s` | `1,000/1,000` succeeded; RAM delta `+0.01 MB` WS / `+0.00 MB` Private |
-| **REST API latency** (same 1,000-request run) | Avg `0.778 ms` | p50 `0.741 ms`, p95 `0.940 ms`, p99 `1.139 ms` |
+| **Cold GUI + WebView2 + 38-plugin smoke test** (`--smoke-test --url about:blank`) | `~1,219 ms` (warm) | Window creation + WebView2 init + bridge/settings verification + IPC exit |
+| **REST API sequential throughput** (`1,000` × `GET /api/v1/health`) | `1,194.6 req/s` | `1,000/1,000` succeeded on `--api-only` (`10.89 MB` WS / `4.27 MB` Private) |
+| **REST API latency** (same 1,000-request run) | Avg `0.812 ms` | p50 `0.760 ms`, p95 `1.175 ms`, p99 `1.478 ms` |
 
 ## Performance Profile (Classic vs Non-Classic Workloads)
 
