@@ -525,7 +525,9 @@ struct WakeBridge {
 
 pub fn run(args: CliArgs) -> i32 {
     #[cfg(windows)]
-    ensure_webview2_runtime_env();
+    if !args.api_only {
+        ensure_webview2_runtime_env();
+    }
 
     let config_store = match &args.config_dir {
         Some(dir) => ConfigStore::load_from_dir(dir),

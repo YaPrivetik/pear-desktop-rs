@@ -189,7 +189,12 @@
 
     state.currentSong = song;
     if (changed) {
+      const activeVideo = document.querySelector("video");
+      if (activeVideo) {
+        song.isPaused = Boolean(activeVideo.paused || activeVideo.ended);
+      }
       state.lastVideoId = song.videoId || "";
+      state.lastReportedPlaying = !song.isPaused;
       postIpc({ type: "songInfoUpdate", song });
       if (song.videoId && isPluginEnabled("sponsorblock")) {
         postIpc({ type: "sponsorBlockLookup", video_id: song.videoId });
