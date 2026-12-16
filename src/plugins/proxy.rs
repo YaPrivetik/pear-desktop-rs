@@ -37,20 +37,49 @@ pub fn parse_wry_proxy(raw: &str) -> Option<ProxyConfig> {
 }
 
 pub fn build_http_client(proxy_raw: Option<&str>) -> reqwest::Client {
-    let mut builder = reqwest::Client::builder()
-        .user_agent("pear-desktop-rs/0.1.0")
-        .timeout(std::time::Duration::from_secs(12));
+    let ua = concat!("pear-desktop-rs/", env!("CARGO_PKG_VERSION"));
+    let base_builder = || {
+        reqwest::Client::builder()
+            .user_agent(ua)
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(12))
+    };
 
     if let Some(raw) = proxy_raw {
         let trimmed = raw.trim();
-        if !trimmed.is_empty()
-            && let Ok(proxy) = reqwest::Proxy::all(trimmed)
-        {
-            builder = builder.proxy(proxy);
+        if !trimmed.is_empty() {
+            match reqwest::Proxy::all(trimmed) {
+                Ok(proxy) => match base_builder().proxy(proxy).build() {
+                    Ok(client) => return client,
+                    Err(e) => {
+                        tracing::warn!(
+                            "Failed to build HTTP client with proxy '{}': {}; falling back to direct client",
+                            trimmed,
+                            e
+                        );
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(
+                        "Invalid proxy URL '{}': {}; falling back to direct client",
+                        trimmed,
+                        e
+                    );
+                }
+            }
         }
     }
 
-    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+    match base_builder().build() {
+        Ok(client) => client,
+        Err(e) => {
+            tracing::error!("Failed to build default HTTP client: {}", e);
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(12))
+                .build()
+                .unwrap_or_default()
+        }
+    }
 }
 
 #[cfg(test)]

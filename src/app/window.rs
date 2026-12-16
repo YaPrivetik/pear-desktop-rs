@@ -189,8 +189,8 @@ pub fn run(args: CliArgs) -> i32 {
     let _rt_guard = rt.enter();
 
     let player = SharedPlayerState::new();
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<PlayerControlCommand>();
-    let (notify_tx, mut notify_rx) = mpsc::unbounded_channel::<BackendNotification>();
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<PlayerControlCommand>(256);
+    let (notify_tx, mut notify_rx) = mpsc::channel::<BackendNotification>(256);
 
     let allow_local_and_about = args.smoke_test || args.url.is_some();
     let plugin_mgr = PluginRuntimeManager::new(
@@ -729,7 +729,7 @@ fn handle_frontend_message(
     tray: &mut Option<AppTray>,
     shortcuts_bridge: &mut GlobalShortcutsBridge,
     media_controls: &mut Option<OsMediaControls>,
-    cmd_tx: &mpsc::UnboundedSender<PlayerControlCommand>,
+    cmd_tx: &mpsc::Sender<PlayerControlCommand>,
     proxy: &EventLoopProxy<UserEvent>,
     smoke_test: bool,
     smoke_triggered: &mut bool,
@@ -940,11 +940,12 @@ fn on_plugin_config_changed(
     menu_bar: &AppMenuBar,
     shortcuts_bridge: &mut GlobalShortcutsBridge,
     media_controls: &mut Option<OsMediaControls>,
-    cmd_tx: &mpsc::UnboundedSender<PlayerControlCommand>,
+    cmd_tx: &mpsc::Sender<PlayerControlCommand>,
 ) {
     let cfg = config_store.get();
     menu_bar.sync_checks(&cfg);
     sync_frontend_config(webview, config_store);
+    plugin_mgr.notify_config_changed();
 
     if plugin_id == "api-server" {
         let mgr = Arc::clone(plugin_mgr);
@@ -1013,7 +1014,7 @@ fn handle_menu_action(
     tray: &mut Option<AppTray>,
     shortcuts_bridge: &mut GlobalShortcutsBridge,
     media_controls: &mut Option<OsMediaControls>,
-    cmd_tx: &mpsc::UnboundedSender<PlayerControlCommand>,
+    cmd_tx: &mpsc::Sender<PlayerControlCommand>,
 ) {
     match action {
         MenuAction::OpenSettings => {

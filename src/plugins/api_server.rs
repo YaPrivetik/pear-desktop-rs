@@ -128,7 +128,7 @@ pub fn is_allowed_remote_command(cmd: &PlayerControlCommand) -> bool {
 pub struct ApiState {
     pub player: SharedPlayerState,
     pub config_store: ConfigStore,
-    pub cmd_tx: mpsc::UnboundedSender<PlayerControlCommand>,
+    pub cmd_tx: mpsc::Sender<PlayerControlCommand>,
 }
 
 /// Computes RFC 2104 HMAC-SHA256 hex digest for API bearer tokens.
@@ -261,6 +261,7 @@ pub fn build_router(state: ApiState) -> Router {
         .allow_origin(Any)
         .allow_methods(Any)
         .allow_headers(Any);
+    let ws_permits = Arc::new(tokio::sync::Semaphore::new(32));
 
     Router::new()
         .route("/api/v1/health", get(health_handler))
@@ -289,6 +290,7 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/api/v1/play-index", post(play_index_handler))
         .route("/api/v1/search", post(search_handler))
         .route("/api/v1/ws", get(ws_handler))
+        .layer(axum::Extension(ws_permits))
         .layer(cors)
         .with_state(Arc::new(state))
 }
@@ -329,21 +331,26 @@ async fn auth_client_handler(
     if trimmed.is_empty() || trimmed.len() > 128 {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let secret = ensure_secret(&state.config_store);
-    let token_res = state.config_store.update(|cfg| {
-        let mut api_cfg: ApiServerConfig = cfg.plugin_config("api-server");
-        if api_cfg.secret.trim().is_empty() || api_cfg.secret == LEGACY_DEFAULT_SECRET {
-            api_cfg.secret = secret.clone();
-        }
-        if !api_cfg.authorized_clients.contains(&trimmed) {
-            if api_cfg.authorized_clients.len() >= MAX_AUTHORIZED_CLIENTS {
-                return Err(StatusCode::TOO_MANY_REQUESTS);
+    let store = state.config_store.clone();
+    let token_res = tokio::task::spawn_blocking(move || {
+        let secret = ensure_secret(&store);
+        store.update(|cfg| {
+            let mut api_cfg: ApiServerConfig = cfg.plugin_config("api-server");
+            if api_cfg.secret.trim().is_empty() || api_cfg.secret == LEGACY_DEFAULT_SECRET {
+                api_cfg.secret = secret.clone();
             }
-            api_cfg.authorized_clients.push(trimmed.clone());
-            cfg.set_plugin_config("api-server", &api_cfg);
-        }
-        Ok(issue_token(&api_cfg.secret, &trimmed))
-    })?;
+            if !api_cfg.authorized_clients.contains(&trimmed) {
+                if api_cfg.authorized_clients.len() >= MAX_AUTHORIZED_CLIENTS {
+                    return Err(StatusCode::TOO_MANY_REQUESTS);
+                }
+                api_cfg.authorized_clients.push(trimmed.clone());
+                cfg.set_plugin_config("api-server", &api_cfg);
+            }
+            Ok(issue_token(&api_cfg.secret, &trimmed))
+        })
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
     Ok(Json(AuthResponse {
         access_token: token_res,
     }))
@@ -428,11 +435,16 @@ async fn get_plugins_handler(
 }
 
 fn dispatch_cmd(state: &ApiState, cmd: PlayerControlCommand) -> StatusCode {
-    if state.cmd_tx.send(cmd).is_err() {
-        warn!("API command receiver dropped");
-        StatusCode::SERVICE_UNAVAILABLE
-    } else {
-        StatusCode::NO_CONTENT
+    match state.cmd_tx.try_send(cmd) {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            warn!("API command channel full; returning 429");
+            StatusCode::TOO_MANY_REQUESTS
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            warn!("API command receiver dropped");
+            StatusCode::SERVICE_UNAVAILABLE
+        }
     }
 }
 
@@ -635,6 +647,7 @@ async fn search_handler(
 async fn ws_handler(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
+    axum::Extension(ws_permits): axum::Extension<Arc<tokio::sync::Semaphore>>,
     State(state): State<Arc<ApiState>>,
 ) -> Result<impl IntoResponse, StatusCode> {
     let cfg: ApiServerConfig = state.config_store.get().plugin_config("api-server");
@@ -642,10 +655,20 @@ async fn ws_handler(
         reject_browser_origin(&headers)?;
     }
     check_auth(&headers, &state)?;
-    Ok(ws.on_upgrade(move |socket| handle_ws(socket, state)))
+    let permit = ws_permits
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    Ok(ws
+        .max_message_size(64 * 1024)
+        .max_frame_size(64 * 1024)
+        .on_upgrade(move |socket| handle_ws(socket, state, permit)))
 }
 
-async fn handle_ws(mut socket: WebSocket, state: Arc<ApiState>) {
+async fn handle_ws(
+    mut socket: WebSocket,
+    state: Arc<ApiState>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+) {
     let snap = state.player.snapshot().await;
     if let Ok(initial) = serde_json::to_string(&serde_json::json!({
         "type": "PLAYER_INFO",
@@ -656,8 +679,14 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<ApiState>) {
         "muted": snap.volume.is_muted,
         "repeat": snap.repeat_mode,
         "shuffle": snap.shuffle,
-    })) {
-        let _ = socket.send(Message::Text(initial.into())).await;
+    })) && tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        socket.send(Message::Text(initial.into())),
+    )
+    .await
+    .is_err()
+    {
+        return;
     }
 
     let mut rx = state.player.subscribe();
@@ -666,10 +695,15 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<ApiState>) {
             recv = rx.recv() => {
                 match recv {
                     Ok(evt) => {
-                        if let Ok(text) = serde_json::to_string(&evt)
-                            && socket.send(Message::Text(text.into())).await.is_err()
-                        {
-                            break;
+                        if let Ok(text) = serde_json::to_string(&evt) {
+                            let send_res = tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                socket.send(Message::Text(text.into())),
+                            )
+                            .await;
+                            if !matches!(send_res, Ok(Ok(()))) {
+                                break;
+                            }
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -682,7 +716,7 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<ApiState>) {
                         if let Ok(cmd) = serde_json::from_str::<PlayerControlCommand>(&txt)
                             && is_allowed_remote_command(&cmd)
                         {
-                            let _ = state.cmd_tx.send(cmd);
+                            let _ = state.cmd_tx.try_send(cmd);
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break,

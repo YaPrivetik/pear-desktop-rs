@@ -126,6 +126,14 @@ fn parse_key_code(token: &str) -> Option<Code> {
     Some(code)
 }
 
+fn finite_duration(secs: f64) -> Option<std::time::Duration> {
+    if secs.is_finite() && secs >= 0.0 {
+        std::time::Duration::try_from_secs_f64(secs).ok()
+    } else {
+        None
+    }
+}
+
 pub struct GlobalShortcutsBridge {
     manager: Option<GlobalHotKeyManager>,
     registered: Vec<(HotKey, PlayerControlCommand)>,
@@ -152,13 +160,21 @@ impl GlobalShortcutsBridge {
         }
     }
 
-    pub fn apply_config(&mut self, cfg: &ShortcutsConfig) {
+    pub fn unregister_all(&mut self) {
         let Some(manager) = self.manager.as_ref() else {
+            self.registered.clear();
             return;
         };
         for (hk, _) in self.registered.drain(..) {
             let _ = manager.unregister(hk);
         }
+    }
+
+    pub fn apply_config(&mut self, cfg: &ShortcutsConfig) {
+        self.unregister_all();
+        let Some(manager) = self.manager.as_ref() else {
+            return;
+        };
         if !cfg.enabled {
             return;
         }
@@ -191,12 +207,21 @@ impl GlobalShortcutsBridge {
     }
 }
 
+impl Drop for GlobalShortcutsBridge {
+    fn drop(&mut self) {
+        self.unregister_all();
+    }
+}
+
 pub struct OsMediaControls {
     controls: Option<MediaControls>,
 }
 
 impl OsMediaControls {
-    pub fn new(hwnd: Option<*mut std::ffi::c_void>, cmd_tx: mpsc::UnboundedSender<PlayerControlCommand>) -> Self {
+    pub fn new(
+        hwnd: Option<*mut std::ffi::c_void>,
+        cmd_tx: mpsc::Sender<PlayerControlCommand>,
+    ) -> Self {
         let config = PlatformConfig {
             dbus_name: "pear_desktop_rs",
             display_name: "Pear Desktop",
@@ -223,8 +248,10 @@ impl OsMediaControls {
                     }
                     _ => None,
                 };
-                if let Some(c) = cmd {
-                    let _ = cmd_tx.send(c);
+                if let Some(c) = cmd
+                    && cmd_tx.try_send(c).is_err()
+                {
+                    warn!("OS MediaControls dropped command: channel full or closed");
                 }
             })
         {
@@ -238,7 +265,7 @@ impl OsMediaControls {
             return;
         };
         let duration = if song.song_duration > 0.0 {
-            Some(std::time::Duration::from_secs_f64(song.song_duration))
+            finite_duration(song.song_duration)
         } else {
             None
         };
@@ -255,9 +282,7 @@ impl OsMediaControls {
         let Some(c) = self.controls.as_mut() else {
             return;
         };
-        let progress = Some(souvlaki::MediaPosition(std::time::Duration::from_secs_f64(
-            elapsed_secs.max(0.0),
-        )));
+        let progress = finite_duration(elapsed_secs.max(0.0)).map(souvlaki::MediaPosition);
         let pb = if is_playing {
             MediaPlayback::Playing { progress }
         } else {

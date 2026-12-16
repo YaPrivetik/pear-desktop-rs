@@ -38,14 +38,24 @@ impl Default for LumiaStreamConfig {
 }
 
 pub fn build_tuna_payload(song: &SongInfo, is_playing: bool, elapsed: f64) -> serde_json::Value {
+    let safe_elapsed_ms = if elapsed.is_finite() {
+        (elapsed.max(0.0) * 1000.0).min(u64::MAX as f64) as u64
+    } else {
+        0
+    };
+    let safe_duration_ms = if song.song_duration.is_finite() {
+        (song.song_duration.max(0.0) * 1000.0).min(u64::MAX as f64) as u64
+    } else {
+        0
+    };
     serde_json::json!({
         "data": {
             "cover": song.image_src.as_deref().unwrap_or(""),
             "title": song.title,
             "artists": [song.artist],
             "status": if is_playing { "playing" } else { "stopped" },
-            "progress": (elapsed.max(0.0) * 1000.0) as u64,
-            "duration": (song.song_duration.max(0.0) * 1000.0) as u64,
+            "progress": safe_elapsed_ms,
+            "duration": safe_duration_ms,
             "album": song.album.as_deref().unwrap_or(""),
             "lyrics": "",
         },
@@ -82,11 +92,25 @@ pub async fn push_tuna_obs(
     song: &SongInfo,
     is_playing: bool,
     elapsed: f64,
-) {
+) -> bool {
     let url = format!("http://{}:{}/", cfg.host, cfg.port);
     let payload = build_tuna_payload(song, is_playing, elapsed);
-    if let Err(e) = http.post(&url).json(&payload).send().await {
-        debug!("Tuna OBS push skipped/failed ({}): {}", url, e);
+    match http
+        .post(&url)
+        .timeout(std::time::Duration::from_secs(2))
+        .json(&payload)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => true,
+        Ok(resp) => {
+            debug!("Tuna OBS HTTP {} ({})", resp.status(), url);
+            false
+        }
+        Err(e) => {
+            debug!("Tuna OBS push skipped/failed ({}): {}", url, e);
+            false
+        }
     }
 }
 
@@ -95,11 +119,25 @@ pub async fn push_lumiastream(
     cfg: &LumiaStreamConfig,
     song: &SongInfo,
     is_playing: bool,
-) {
+) -> bool {
     let url = cfg.endpoint.trim_end_matches('/');
     let payload = build_lumiastream_payload(song, is_playing);
-    if let Err(e) = http.post(url).json(&payload).send().await {
-        debug!("Lumia Stream push skipped/failed ({}): {}", url, e);
+    match http
+        .post(url)
+        .timeout(std::time::Duration::from_secs(2))
+        .json(&payload)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => true,
+        Ok(resp) => {
+            debug!("Lumia Stream HTTP {} ({})", resp.status(), url);
+            false
+        }
+        Err(e) => {
+            debug!("Lumia Stream push skipped/failed ({}): {}", url, e);
+            false
+        }
     }
 }
 

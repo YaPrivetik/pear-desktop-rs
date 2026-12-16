@@ -12,7 +12,7 @@ use tempfile::TempDir;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
-async fn spawn_test_api(auth_strategy: AuthStrategy) -> (std::net::SocketAddr, SharedPlayerState, mpsc::UnboundedReceiver<PlayerControlCommand>, TempDir) {
+async fn spawn_test_api(auth_strategy: AuthStrategy) -> (std::net::SocketAddr, SharedPlayerState, mpsc::Receiver<PlayerControlCommand>, TempDir) {
     let tmp = TempDir::new().unwrap();
     let config_store = ConfigStore::load_from_dir(tmp.path());
     let api_cfg = ApiServerConfig {
@@ -26,7 +26,7 @@ async fn spawn_test_api(auth_strategy: AuthStrategy) -> (std::net::SocketAddr, S
     config_store.update(|c| c.set_plugin_config("api-server", &api_cfg));
 
     let player = SharedPlayerState::new();
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (cmd_tx, cmd_rx) = mpsc::channel(256);
     let state = ApiState {
         player: player.clone(),
         config_store,

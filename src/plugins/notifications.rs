@@ -1,7 +1,9 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tracing::debug;
+use tokio::sync::Semaphore;
+use tracing::{debug, warn};
 
 use crate::song_info::SongInfo;
 
@@ -116,6 +118,7 @@ pub fn sanitize_toast_fields(song: &SongInfo) -> (String, String) {
 pub struct NotificationDispatcher {
     last_video_id: Option<String>,
     last_sent_at: Option<Instant>,
+    active_toast: Arc<Semaphore>,
 }
 
 impl Default for NotificationDispatcher {
@@ -129,6 +132,7 @@ impl NotificationDispatcher {
         Self {
             last_video_id: None,
             last_sent_at: None,
+            active_toast: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -157,15 +161,27 @@ impl NotificationDispatcher {
 
         #[cfg(windows)]
         {
+            let Ok(permit) = self.active_toast.clone().try_acquire_owned() else {
+                debug!("Skipping toast notification: previous toast process still running");
+                return;
+            };
             ensure_windows_aumid_registered();
             let mut cmd = tokio::process::Command::new("powershell");
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            cmd.kill_on_drop(true);
             cmd.args(["-NoProfile", "-NonInteractive", "-Command", TOAST_PS_SCRIPT])
                 .env("PEAR_TOAST_TITLE", &title)
                 .env("PEAR_TOAST_ARTIST", &artist);
             if let Ok(mut child) = cmd.spawn() {
                 tokio::spawn(async move {
-                    let _ = child.wait().await;
+                    let _permit = permit;
+                    if tokio::time::timeout(Duration::from_secs(10), child.wait())
+                        .await
+                        .is_err()
+                    {
+                        warn!("Toast PowerShell process timed out; killing");
+                        let _ = child.kill().await;
+                    }
                 });
             }
         }

@@ -307,10 +307,16 @@ pub struct ConfigStore {
 
 impl ConfigStore {
     pub fn default_config_dir() -> PathBuf {
-        if let Ok(env_dir) = std::env::var("PEAR_CONFIG_DIR") {
-            let trimmed = env_dir.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed);
+        if let Some(env_os) = std::env::var_os("PEAR_CONFIG_DIR") {
+            let env_str = env_os.to_string_lossy();
+            let trimmed = env_str.trim();
+            let unquoted = trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .map(str::trim)
+                .unwrap_or(trimmed);
+            if !unquoted.is_empty() {
+                return PathBuf::from(unquoted);
             }
         }
         ProjectDirs::from("com.github.pear-devs", "pear-devs", "pear-desktop-rs")
@@ -335,6 +341,11 @@ impl ConfigStore {
                     Ok(cfg) => cfg,
                     Err(e) => {
                         warn!("Corrupt config.json at {:?}, using defaults: {}", config_path, e);
+                        let corrupt_path = config_dir.join("config.json.corrupt");
+                        if !corrupt_path.exists() {
+                            let _ = fs::rename(&config_path, &corrupt_path)
+                                .or_else(|_| fs::copy(&config_path, &corrupt_path).map(|_| ()));
+                        }
                         AppConfig::default()
                     }
                 }
@@ -367,7 +378,13 @@ impl ConfigStore {
     }
 
     pub fn get(&self) -> AppConfig {
-        self.inner.read().expect("config lock poisoned").clone()
+        self.inner
+            .read()
+            .unwrap_or_else(|e| {
+                warn!("config RwLock poisoned on read; recovering inner state");
+                e.into_inner()
+            })
+            .clone()
     }
 
     pub fn update<F, R>(&self, f: F) -> R
@@ -375,7 +392,10 @@ impl ConfigStore {
         F: FnOnce(&mut AppConfig) -> R,
     {
         let result = {
-            let mut guard = self.inner.write().expect("config lock poisoned");
+            let mut guard = self.inner.write().unwrap_or_else(|e| {
+                warn!("config RwLock poisoned on write; recovering inner state");
+                e.into_inner()
+            });
             f(&mut guard)
         };
         if let Err(e) = self.save() {
@@ -385,16 +405,54 @@ impl ConfigStore {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let _save_guard = self.save_lock.lock().expect("save lock poisoned");
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let _save_guard = self.save_lock.lock().unwrap_or_else(|e| {
+            warn!("config save Mutex poisoned; recovering inner guard");
+            e.into_inner()
+        });
         fs::create_dir_all(&self.config_dir)?;
         let snapshot = self.get();
         let json = serde_json::to_string_pretty(&snapshot)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let tmp_path = self.config_dir.join("config.json.tmp");
-        fs::write(&tmp_path, json)?;
-        fs::rename(&tmp_path, &self.config_path)?;
-        debug!("Saved config to {:?}", self.config_path);
-        Ok(())
+
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = self
+            .config_dir
+            .join(format!("config.json.{}.{}.tmp", std::process::id(), seq));
+        {
+            let mut file = fs::File::create(&tmp_path)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+        }
+
+        let mut last_err = None;
+        for attempt in 0..5 {
+            match fs::rename(&tmp_path, &self.config_path) {
+                Ok(()) => {
+                    debug!("Saved config to {:?}", self.config_path);
+                    return Ok(());
+                }
+                Err(e)
+                    if attempt < 4
+                        && (e.kind() == std::io::ErrorKind::PermissionDenied
+                            || e.raw_os_error() == Some(32)
+                            || e.raw_os_error() == Some(5)) =>
+                {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    break;
+                }
+            }
+        }
+        let _ = fs::remove_file(&tmp_path);
+        Err(last_err.unwrap_or_else(|| std::io::Error::other("config rename failed")))
     }
 
     /// Reads valid `.css` theme files referenced in `options.themes` (regular files <= 2 MiB).

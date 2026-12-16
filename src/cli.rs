@@ -28,17 +28,18 @@ impl Default for CliArgs {
 }
 
 impl CliArgs {
-    pub fn parse_from<I, S>(iter: I) -> Result<Self, String>
+    pub fn parse_from_os<I, S>(iter: I) -> Result<Self, String>
     where
         I: IntoIterator<Item = S>,
-        S: Into<String>,
+        S: Into<std::ffi::OsString>,
     {
         let mut args = Self::default();
         let mut it = iter.into_iter().map(Into::into);
         let _bin = it.next();
 
-        while let Some(arg) = it.next() {
-            match arg.as_str() {
+        while let Some(raw_os) = it.next() {
+            let arg = raw_os.to_string_lossy();
+            match arg.as_ref() {
                 "-h" | "--help" => args.help = true,
                 "-v" | "--version" => args.version = true,
                 "--devtools" => args.devtools = true,
@@ -46,7 +47,7 @@ impl CliArgs {
                 "--api-only" => args.api_only = true,
                 "--url" => {
                     let val = it.next().ok_or_else(|| "--url requires a value".to_string())?;
-                    args.url = Some(val);
+                    args.url = Some(val.to_string_lossy().into_owned());
                 }
                 "--config-dir" => {
                     let val = it
@@ -58,9 +59,10 @@ impl CliArgs {
                     let val = it
                         .next()
                         .ok_or_else(|| "--smoke-timeout requires seconds".to_string())?;
-                    let secs = val
+                    let s = val.to_string_lossy();
+                    let secs = s
                         .parse::<u64>()
-                        .map_err(|_| format!("invalid --smoke-timeout: {val}"))?;
+                        .map_err(|_| format!("invalid --smoke-timeout: {s}"))?;
                     args.smoke_timeout_secs = secs.max(3);
                 }
                 other if other.starts_with("http://")
@@ -76,6 +78,14 @@ impl CliArgs {
             }
         }
         Ok(args)
+    }
+
+    pub fn parse_from<I, S>(iter: I) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self::parse_from_os(iter.into_iter().map(|s| std::ffi::OsString::from(s.into())))
     }
 
     pub fn help_text() -> &'static str {

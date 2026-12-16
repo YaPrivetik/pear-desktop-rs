@@ -94,7 +94,7 @@ pub fn lastfm_api_sig(params: &BTreeMap<String, String>, secret: &str) -> String
 }
 
 pub fn should_scrobble_media(song: &SongInfo, cfg: &ScrobblerConfig) -> bool {
-    if !song.is_valid() || song.song_duration < 30.0 {
+    if !song.is_valid() || !song.song_duration.is_finite() || song.song_duration < 30.0 {
         return false;
     }
     if cfg.scrobble_other_media {
@@ -306,12 +306,53 @@ impl ScrobblerClient {
         params.insert("api_sig".into(), sig);
         params.insert("format".into(), "json".into());
 
-        match self.http.post(&lfm.api_root).form(&params).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                debug!("Last.fm {} succeeded for {}", method, song.title);
+        for attempt in 0..2 {
+            match self.http.post(&lfm.api_root).form(&params).send().await {
+                Ok(mut resp) if resp.status().is_success() => {
+                    let mut body = Vec::new();
+                    while let Ok(Some(chunk)) = resp.chunk().await {
+                        if body.len().saturating_add(chunk.len()) > 64 * 1024 {
+                            break;
+                        }
+                        body.extend_from_slice(&chunk);
+                    }
+                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body)
+                        && let Some(err_code) = val.get("error")
+                    {
+                        let msg = val
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown");
+                        warn!(
+                            "Last.fm {} API error {} ({}) for {}",
+                            method, err_code, msg, song.title
+                        );
+                        return;
+                    }
+                    debug!("Last.fm {} succeeded for {}", method, song.title);
+                    return;
+                }
+                Ok(resp) if resp.status().is_server_error() && attempt == 0 => {
+                    warn!(
+                        "Last.fm {} returned {}, retrying once",
+                        method,
+                        resp.status()
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+                Ok(resp) => {
+                    warn!("Last.fm {} returned {}", method, resp.status());
+                    return;
+                }
+                Err(e) if attempt == 0 => {
+                    warn!("Last.fm {} failed ({}), retrying once", method, e);
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+                Err(e) => {
+                    warn!("Last.fm {} failed: {}", method, e);
+                    return;
+                }
             }
-            Ok(resp) => warn!("Last.fm {} returned {}", method, resp.status()),
-            Err(e) => warn!("Last.fm {} failed: {}", method, e),
         }
     }
 

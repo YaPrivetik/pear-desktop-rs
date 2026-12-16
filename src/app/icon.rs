@@ -1,12 +1,18 @@
 /// Generates a crisp 32x32 RGBA Pear Desktop icon programmatically.
 pub fn generate_rgba_icon(size: u32) -> Vec<u8> {
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    let Some(byte_len) = (size as usize)
+        .checked_mul(size as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return Vec::new();
+    };
+    let mut rgba = vec![0u8; byte_len];
     let s = size as f32;
     for y in 0..size {
         for x in 0..size {
             let nx = (x as f32 + 0.5) / s;
             let ny = (y as f32 + 0.5) / s;
-            let idx = ((y * size + x) * 4) as usize;
+            let idx = ((y as usize) * (size as usize) + (x as usize)) * 4;
 
             // Pear silhouette: lower circle + upper narrower circle
             let dx_low = (nx - 0.50) / 0.34;

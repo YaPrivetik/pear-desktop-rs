@@ -138,9 +138,25 @@ impl SponsorBlockClient {
             return Err(format!("SponsorBlock HTTP {}", resp.status()));
         }
 
-        let raw: Vec<SkipSegment> = resp
-            .json()
+        if let Some(len) = resp.content_length()
+            && len > 2 * 1024 * 1024
+        {
+            return Err("SponsorBlock response exceeded 2 MiB limit".to_string());
+        }
+        let mut resp = resp;
+        let mut body = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
+            .map_err(|e| format!("SponsorBlock read failed: {e}"))?
+        {
+            if body.len().saturating_add(chunk.len()) > 2 * 1024 * 1024 {
+                return Err("SponsorBlock response exceeded 2 MiB limit".to_string());
+            }
+            body.extend_from_slice(&chunk);
+        }
+
+        let raw: Vec<SkipSegment> = serde_json::from_slice(&body)
             .map_err(|e| format!("SponsorBlock JSON decode failed: {e}"))?;
 
         let merged = sort_and_merge_segments(&raw);

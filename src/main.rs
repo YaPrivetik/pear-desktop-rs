@@ -18,7 +18,7 @@ fn attach_parent_console_if_needed(args: &CliArgs) {
 }
 
 fn main() {
-    let args = match CliArgs::parse_from(std::env::args()) {
+    let args = match CliArgs::parse_from_os(std::env::args_os()) {
         Ok(a) => a,
         Err(e) => {
             #[cfg(windows)]

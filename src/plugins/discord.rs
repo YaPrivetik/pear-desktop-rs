@@ -75,10 +75,9 @@ pub fn decode_ipc_frame(bytes: &[u8]) -> Option<(u32, serde_json::Value)> {
     }
     let opcode = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
     let len = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
-    if bytes.len() < 8 + len {
-        return None;
-    }
-    let val = serde_json::from_slice(&bytes[8..8 + len]).ok()?;
+    let end = 8usize.checked_add(len)?;
+    let slice = bytes.get(8..end)?;
+    let val = serde_json::from_slice(slice).ok()?;
     Some((opcode, val))
 }
 
@@ -128,9 +127,19 @@ pub fn build_set_activity_payload(
         serde_json::json!(cfg.status_display_type),
     );
 
-    if is_playing && !cfg.hide_duration_left && song.song_duration > 0.0 {
-        let start = (now_secs - elapsed_seconds.max(0.0)).max(0.0) as u64;
-        let end = start + (song.song_duration.max(1.0) as u64);
+    if is_playing
+        && !cfg.hide_duration_left
+        && song.song_duration.is_finite()
+        && song.song_duration > 0.0
+    {
+        let elapsed = if elapsed_seconds.is_finite() {
+            elapsed_seconds.max(0.0)
+        } else {
+            0.0
+        };
+        let start = (now_secs - elapsed).max(0.0) as u64;
+        let duration_secs = song.song_duration.clamp(1.0, u64::MAX as f64) as u64;
+        let end = start.saturating_add(duration_secs);
         activity.insert(
             "timestamps".to_string(),
             serde_json::json!({ "start": start, "end": end }),
@@ -208,6 +217,8 @@ fn truncate_discord_field(input: &str, max_chars: usize) -> String {
 
 pub struct DiscordClient {
     nonce: u64,
+    backoff_secs: u64,
+    next_retry_at: Option<tokio::time::Instant>,
     #[cfg(windows)]
     pipe: Option<tokio::net::windows::named_pipe::NamedPipeClient>,
     #[cfg(not(windows))]
@@ -224,6 +235,8 @@ impl DiscordClient {
     pub fn new() -> Self {
         Self {
             nonce: 1,
+            backoff_secs: 5,
+            next_retry_at: None,
             #[cfg(windows)]
             pipe: None,
             #[cfg(not(windows))]
@@ -253,7 +266,53 @@ impl DiscordClient {
         }
     }
 
+    pub fn can_attempt_reconnect(&self) -> bool {
+        self.next_retry_at
+            .is_none_or(|t| tokio::time::Instant::now() >= t)
+    }
+
+    fn record_connect_failure(&mut self) {
+        self.next_retry_at =
+            Some(tokio::time::Instant::now() + std::time::Duration::from_secs(self.backoff_secs));
+        self.backoff_secs = (self.backoff_secs * 2).min(60);
+    }
+
+    fn record_connect_success(&mut self) {
+        self.backoff_secs = 5;
+        self.next_retry_at = None;
+    }
+
+    async fn read_handshake_response<R: tokio::io::AsyncRead + Unpin>(
+        reader: &mut R,
+    ) -> Option<(u32, serde_json::Value)> {
+        let mut hdr = [0u8; 8];
+        tokio::time::timeout(std::time::Duration::from_secs(2), reader.read_exact(&mut hdr))
+            .await
+            .ok()?
+            .ok()?;
+        let len = u32::from_le_bytes(hdr[4..8].try_into().ok()?) as usize;
+        if len > 64 * 1024 {
+            return None;
+        }
+        let mut frame = Vec::with_capacity(8 + len);
+        frame.extend_from_slice(&hdr);
+        frame.resize(8 + len, 0);
+        if len > 0 {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                reader.read_exact(&mut frame[8..]),
+            )
+            .await
+            .ok()?
+            .ok()?;
+        }
+        decode_ipc_frame(&frame)
+    }
+
     pub async fn connect(&mut self) -> Result<(), String> {
+        if !self.can_attempt_reconnect() {
+            return Err("Discord IPC reconnect in backoff".to_string());
+        }
         #[cfg(windows)]
         {
             use tokio::net::windows::named_pipe::ClientOptions;
@@ -264,24 +323,25 @@ impl DiscordClient {
                         IpcOpcode::Handshake,
                         &build_handshake_payload(DISCORD_CLIENT_ID),
                     );
-                    if client.write_all(&hs).await.is_ok() {
-                        let mut buf = [0u8; 4096];
-                        if let Ok(Ok(read_bytes)) = tokio::time::timeout(
-                            std::time::Duration::from_secs(2),
-                            client.read(&mut buf),
-                        )
-                        .await
-                            && read_bytes >= 8
-                            && decode_ipc_frame(&buf[..read_bytes])
-                                .is_some_and(|(op, _)| op != IpcOpcode::Close as u32)
-                        {
-                            info!("Connected to Discord IPC pipe {}", path);
-                            self.pipe = Some(client);
-                            return Ok(());
-                        }
+                    let write_ok = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        client.write_all(&hs),
+                    )
+                    .await
+                    .is_ok_and(|r| r.is_ok());
+                    if write_ok
+                        && Self::read_handshake_response(&mut client)
+                            .await
+                            .is_some_and(|(op, _)| op != IpcOpcode::Close as u32)
+                    {
+                        info!("Connected to Discord IPC pipe {}", path);
+                        self.pipe = Some(client);
+                        self.record_connect_success();
+                        return Ok(());
                     }
                 }
             }
+            self.record_connect_failure();
             Err("Discord IPC named pipe not found".to_string())
         }
 
@@ -297,28 +357,36 @@ impl DiscordClient {
             for dir in dirs {
                 for i in 0..10 {
                     let path = format!("{}/discord-ipc-{}", dir.trim_end_matches('/'), i);
-                    if let Ok(mut stream) = tokio::net::UnixStream::connect(&path).await {
+                    if let Ok(Ok(mut stream)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        tokio::net::UnixStream::connect(&path),
+                    )
+                    .await
+                    {
                         let hs = encode_ipc_frame(
                             IpcOpcode::Handshake,
                             &build_handshake_payload(DISCORD_CLIENT_ID),
                         );
-                        if stream.write_all(&hs).await.is_ok() {
-                            let mut buf = [0u8; 4096];
-                            if let Ok(Ok(n)) = tokio::time::timeout(
-                                std::time::Duration::from_secs(2),
-                                stream.read(&mut buf),
-                            )
-                            .await
-                                && n >= 8
-                            {
-                                info!("Connected to Discord IPC socket {}", path);
-                                self.stream = Some(stream);
-                                return Ok(());
-                            }
+                        let write_ok = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            stream.write_all(&hs),
+                        )
+                        .await
+                        .is_ok_and(|r| r.is_ok());
+                        if write_ok
+                            && Self::read_handshake_response(&mut stream)
+                                .await
+                                .is_some_and(|(op, _)| op != IpcOpcode::Close as u32)
+                        {
+                            info!("Connected to Discord IPC socket {}", path);
+                            self.stream = Some(stream);
+                            self.record_connect_success();
+                            return Ok(());
                         }
                     }
                 }
             }
+            self.record_connect_failure();
             Err("Discord IPC socket not found".to_string())
         }
     }
@@ -339,33 +407,81 @@ impl DiscordClient {
         let frame = encode_ipc_frame(IpcOpcode::Frame, &payload);
 
         #[cfg(windows)]
-        let io_res = if let Some(pipe) = self.pipe.as_mut() {
-            let res = pipe.write_all(&frame).await;
+        let (io_res, closed_by_peer) = if let Some(pipe) = self.pipe.as_mut() {
+            let res = match tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                pipe.write_all(&frame),
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Discord IPC write timed out",
+                )),
+            };
+            let mut closed = false;
             if res.is_ok() {
                 let mut drain = [0u8; 4096];
-                let _ = tokio::time::timeout(
+                if let Ok(read_res) = tokio::time::timeout(
                     std::time::Duration::from_millis(60),
                     pipe.read(&mut drain),
                 )
-                .await;
+                .await
+                {
+                    match read_res {
+                        Ok(0) | Err(_) => closed = true,
+                        Ok(n) => {
+                            if decode_ipc_frame(&drain[..n])
+                                .is_some_and(|(op, _)| op == IpcOpcode::Close as u32)
+                            {
+                                closed = true;
+                            }
+                        }
+                    }
+                }
             }
-            res
+            (res, closed)
         } else {
             return Err("not connected".into());
         };
 
         #[cfg(not(windows))]
-        let io_res = if let Some(stream) = self.stream.as_mut() {
-            let res = stream.write_all(&frame).await;
+        let (io_res, closed_by_peer) = if let Some(stream) = self.stream.as_mut() {
+            let res = match tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                stream.write_all(&frame),
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Discord IPC write timed out",
+                )),
+            };
+            let mut closed = false;
             if res.is_ok() {
                 let mut drain = [0u8; 4096];
-                let _ = tokio::time::timeout(
+                if let Ok(read_res) = tokio::time::timeout(
                     std::time::Duration::from_millis(60),
                     stream.read(&mut drain),
                 )
-                .await;
+                .await
+                {
+                    match read_res {
+                        Ok(0) | Err(_) => closed = true,
+                        Ok(n) => {
+                            if decode_ipc_frame(&drain[..n])
+                                .is_some_and(|(op, _)| op == IpcOpcode::Close as u32)
+                            {
+                                closed = true;
+                            }
+                        }
+                    }
+                }
             }
-            res
+            (res, closed)
         } else {
             return Err("not connected".into());
         };
@@ -374,6 +490,10 @@ impl DiscordClient {
             warn!("Discord IPC write error: {}", e);
             self.disconnect();
             return Err(e.to_string());
+        }
+        if closed_by_peer {
+            debug!("Discord IPC peer closed connection");
+            self.disconnect();
         }
         debug!("Updated Discord Rich Presence (playing={})", is_playing);
         Ok(())

@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
+use tracing::warn;
 
 pub const DEFAULT_LRCLIB_API: &str = "https://lrclib.net";
 
@@ -73,6 +75,7 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
         }
         if let Some(inner) = line.strip_prefix("[offset:").and_then(|s| s.strip_suffix(']'))
             && let Ok(ms) = inner.trim().parse::<f64>()
+            && ms.is_finite()
         {
             offset_ms = ms;
             continue;
@@ -166,8 +169,8 @@ impl LyricsClient {
         {
             params.push(("album_name", a.trim().to_string()));
         }
-        if duration > 0.0 {
-            params.push(("duration", (duration.round() as u64).to_string()));
+        if duration.is_finite() && duration > 0.0 {
+            params.push(("duration", (duration.min(u64::MAX as f64).round() as u64).to_string()));
         }
 
         let resp = self
@@ -178,27 +181,42 @@ impl LyricsClient {
             .await
             .map_err(|e| format!("LRCLIB request failed: {e}"))?;
 
-        let record: Option<LrcLibRecord> = if resp.status().is_success() {
-            resp.json().await.ok()
-        } else if cfg.show_lyrics_even_if_inexact {
-            let search_resp = self
-                .http
-                .get(format!("{base}/api/search"))
-                .query(&[("track_name", title), ("artist_name", artist)])
-                .send()
-                .await
-                .map_err(|e| format!("LRCLIB search failed: {e}"))?;
-            if search_resp.status().is_success() {
-                search_resp
-                    .json::<Vec<LrcLibRecord>>()
+        let (record, cacheable): (Option<LrcLibRecord>, bool) = if resp.status().is_success() {
+            match read_bounded_json::<LrcLibRecord>(resp, 2 * 1024 * 1024).await {
+                Ok(rec) => (Some(rec), true),
+                Err(e) => {
+                    warn!("LRCLIB JSON decode failed: {}", e);
+                    return Err(e);
+                }
+            }
+        } else if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            if cfg.show_lyrics_even_if_inexact {
+                let search_resp = self
+                    .http
+                    .get(format!("{base}/api/search"))
+                    .query(&[("track_name", title), ("artist_name", artist)])
+                    .send()
                     .await
-                    .ok()
-                    .and_then(|mut list| list.drain(..).next())
+                    .map_err(|e| format!("LRCLIB search failed: {e}"))?;
+                if search_resp.status().is_success() {
+                    match read_bounded_json::<Vec<LrcLibRecord>>(search_resp, 2 * 1024 * 1024).await
+                    {
+                        Ok(mut list) => (list.drain(..).next(), true),
+                        Err(e) => {
+                            warn!("LRCLIB search JSON decode failed: {}", e);
+                            return Err(e);
+                        }
+                    }
+                } else if search_resp.status() == reqwest::StatusCode::NOT_FOUND {
+                    (None, true)
+                } else {
+                    return Err(format!("LRCLIB search HTTP {}", search_resp.status()));
+                }
             } else {
-                None
+                (None, true)
             }
         } else {
-            None
+            return Err(format!("LRCLIB HTTP {}", resp.status()));
         };
 
         let result = match record {
@@ -230,13 +248,38 @@ impl LyricsClient {
             },
         };
 
-        let mut guard = self.cache.write().await;
-        if guard.len() >= 128 {
-            guard.clear();
+        if cacheable {
+            let mut guard = self.cache.write().await;
+            if guard.len() >= 128 {
+                guard.clear();
+            }
+            guard.insert(key, result.clone());
         }
-        guard.insert(key, result.clone());
         Ok(result)
     }
+}
+
+async fn read_bounded_json<T: DeserializeOwned>(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<T, String> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err("LRCLIB response exceeded size limit".to_string());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("LRCLIB read failed: {e}"))?
+    {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("LRCLIB response exceeded size limit".to_string());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|e| format!("LRCLIB JSON decode failed: {e}"))
 }
 
 #[cfg(test)]

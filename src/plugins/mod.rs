@@ -13,8 +13,9 @@ pub mod synced_lyrics;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
@@ -48,12 +49,15 @@ pub enum BackendNotification {
 pub struct PluginRuntimeManager {
     pub config_store: ConfigStore,
     pub player: SharedPlayerState,
-    pub cmd_tx: mpsc::UnboundedSender<PlayerControlCommand>,
-    pub notify_tx: mpsc::UnboundedSender<BackendNotification>,
+    pub cmd_tx: mpsc::Sender<PlayerControlCommand>,
+    pub notify_tx: mpsc::Sender<BackendNotification>,
     pub http: reqwest::Client,
     pub sponsorblock: SponsorBlockClient,
     pub lyrics: LyricsClient,
     api_task: Mutex<Option<JoinHandle<()>>>,
+    loop_task: Mutex<Option<JoinHandle<()>>>,
+    shutdown_tx: watch::Sender<bool>,
+    config_notify: Arc<Notify>,
     api_bound_addr: Arc<Mutex<Option<SocketAddr>>>,
     smoke_mode: bool,
     force_api_server: bool,
@@ -63,8 +67,8 @@ impl PluginRuntimeManager {
     pub fn new(
         config_store: ConfigStore,
         player: SharedPlayerState,
-        cmd_tx: mpsc::UnboundedSender<PlayerControlCommand>,
-        notify_tx: mpsc::UnboundedSender<BackendNotification>,
+        cmd_tx: mpsc::Sender<PlayerControlCommand>,
+        notify_tx: mpsc::Sender<BackendNotification>,
         smoke_mode: bool,
         force_api_server: bool,
     ) -> Arc<Self> {
@@ -86,6 +90,7 @@ impl PluginRuntimeManager {
         let http = proxy::build_http_client(proxy_url.as_deref());
         let sponsorblock = SponsorBlockClient::new(http.clone());
         let lyrics = LyricsClient::new(http.clone());
+        let (shutdown_tx, _) = watch::channel(false);
 
         Arc::new(Self {
             config_store,
@@ -96,18 +101,48 @@ impl PluginRuntimeManager {
             sponsorblock,
             lyrics,
             api_task: Mutex::new(None),
+            loop_task: Mutex::new(None),
+            shutdown_tx,
+            config_notify: Arc::new(Notify::new()),
             api_bound_addr: Arc::new(Mutex::new(None)),
             smoke_mode,
             force_api_server,
         })
     }
 
+    pub fn notify_config_changed(&self) {
+        self.config_notify.notify_one();
+    }
+
+    fn send_notification(&self, notif: BackendNotification) {
+        if self.notify_tx.try_send(notif).is_err() {
+            warn!("Backend notification channel full or closed");
+        }
+    }
+
     pub fn start(self: &Arc<Self>) {
         let mgr = Arc::clone(self);
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             mgr.reconcile_api_server().await;
             mgr.run_event_loop().await;
         });
+        if let Ok(mut guard) = self.loop_task.try_lock() {
+            *guard = Some(handle);
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(handle) = self.loop_task.lock().await.take()
+            && tokio::time::timeout(Duration::from_millis(1500), handle)
+                .await
+                .is_err()
+        {
+            warn!("Plugin event loop did not exit within shutdown timeout");
+        }
+        if let Some(api_handle) = self.api_task.lock().await.take() {
+            api_handle.abort();
+        }
     }
 
     pub async fn api_addr(&self) -> Option<SocketAddr> {
@@ -124,10 +159,11 @@ impl PluginRuntimeManager {
         let cfg = self.config_store.get();
         let api_cfg: ApiServerConfig = cfg.plugin_config("api-server");
         if !api_cfg.enabled && !self.force_api_server {
-            let _ = self.notify_tx.send(BackendNotification::ApiServerBound(None));
+            self.send_notification(BackendNotification::ApiServerBound(None));
             return;
         }
-        api_server::ensure_secret(&self.config_store);
+        let store = self.config_store.clone();
+        let _ = tokio::task::spawn_blocking(move || api_server::ensure_secret(&store)).await;
         let api_cfg: ApiServerConfig = self.config_store.get().plugin_config("api-server");
 
         let state = ApiState {
@@ -139,9 +175,7 @@ impl PluginRuntimeManager {
         match api_server::bind_listener(&api_cfg).await {
             Ok((listener, addr)) => {
                 *self.api_bound_addr.lock().await = Some(addr);
-                let _ = self
-                    .notify_tx
-                    .send(BackendNotification::ApiServerBound(Some(addr)));
+                self.send_notification(BackendNotification::ApiServerBound(Some(addr)));
                 let handle = tokio::spawn(async move {
                     if let Err(e) = api_server::serve_with_listener(listener, state).await {
                         warn!("API server stopped: {}", e);
@@ -151,7 +185,7 @@ impl PluginRuntimeManager {
             }
             Err(e) => {
                 warn!("Failed to start API server: {}", e);
-                let _ = self.notify_tx.send(BackendNotification::ApiServerBound(None));
+                self.send_notification(BackendNotification::ApiServerBound(None));
             }
         }
     }
@@ -163,9 +197,10 @@ impl PluginRuntimeManager {
         }
         match self.sponsorblock.fetch_segments(&video_id, &cfg).await {
             Ok(segments) => {
-                let _ = self
-                    .notify_tx
-                    .send(BackendNotification::SponsorBlockSegments { video_id, segments });
+                self.send_notification(BackendNotification::SponsorBlockSegments {
+                    video_id,
+                    segments,
+                });
             }
             Err(e) => {
                 warn!("SponsorBlock lookup failed: {}", e);
@@ -198,7 +233,7 @@ impl PluginRuntimeManager {
             .await
         {
             Ok(res) => {
-                let _ = self.notify_tx.send(BackendNotification::LyricsLoaded(res));
+                self.send_notification(BackendNotification::LyricsLoaded(res));
             }
             Err(e) => {
                 warn!("SyncedLyrics lookup failed: {}", e);
@@ -213,13 +248,13 @@ impl PluginRuntimeManager {
         }
         match downloader::download_with_yt_dlp(&video_id, &title, &artist, &cfg).await {
             Ok(path) => {
-                let _ = self.notify_tx.send(BackendNotification::DownloadFinished {
+                self.send_notification(BackendNotification::DownloadFinished {
                     ok: true,
                     message: format!("Downloaded: {}", path.display()),
                 });
             }
             Err(e) => {
-                let _ = self.notify_tx.send(BackendNotification::DownloadFinished {
+                self.send_notification(BackendNotification::DownloadFinished {
                     ok: false,
                     message: e,
                 });
@@ -229,39 +264,67 @@ impl PluginRuntimeManager {
 
     async fn run_event_loop(self: Arc<Self>) {
         let mut rx = self.player.subscribe();
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
         let mut discord_client = DiscordClient::new();
-        let scrobbler_client = ScrobblerClient::new(self.http.clone());
+        let scrobbler_client = Arc::new(ScrobblerClient::new(self.http.clone()));
         let mut scrobble_tracker = ScrobbleTracker::default();
         let mut notifier = NotificationDispatcher::new();
 
         let mut paused_since: Option<tokio::time::Instant> = None;
-        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut discord_tick = tokio::time::interval(Duration::from_secs(5));
+        discord_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let mut tuna_failures: u32 = 0;
+        let mut tuna_skip_until: Option<tokio::time::Instant> = None;
+        let mut lumia_failures: u32 = 0;
+        let mut lumia_skip_until: Option<tokio::time::Instant> = None;
 
         loop {
+            let disc_enabled =
+                !self.smoke_mode && self.config_store.get().is_plugin_enabled("discord");
+
             tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        if discord_client.is_connected() {
+                            let disc_cfg: DiscordPluginConfig = self.config_store.get().plugin_config("discord");
+                            let _ = discord_client.send_activity(None, false, 0.0, &disc_cfg).await;
+                            discord_client.disconnect();
+                        }
+                        break;
+                    }
+                }
+                _ = self.config_notify.notified() => {
+                    let disc_cfg: DiscordPluginConfig = self.config_store.get().plugin_config("discord");
+                    if !disc_cfg.enabled && discord_client.is_connected() {
+                        let _ = discord_client.send_activity(None, false, 0.0, &disc_cfg).await;
+                        discord_client.disconnect();
+                    }
+                }
                 evt = rx.recv() => {
                     match evt {
                         Ok(PlayerEvent::VideoChanged { song }) => {
                             let cfg = self.config_store.get();
                             let snap = self.player.snapshot().await;
 
-                            // Notifications
                             let notif_cfg: NotificationsConfig = cfg.plugin_config("notifications");
                             if notif_cfg.enabled && !self.smoke_mode {
                                 notifier.notify_track(&song).await;
                             }
 
-                            // Scrobbler
                             let scrob_cfg: ScrobblerConfig = cfg.plugin_config("scrobbler");
                             if scrob_cfg.enabled {
-                                scrobble_tracker.on_track_changed(&song.video_id);
+                                scrobble_tracker.on_track_changed_with_meta(&song.video_id, &song.title, &song.artist);
                                 if scrobble_tracker.mark_now_playing_needed() {
-                                    scrobbler_client.send_now_playing(&song, &scrob_cfg).await;
+                                    let sc = Arc::clone(&scrobbler_client);
+                                    let s = song.clone();
+                                    let c = scrob_cfg.clone();
+                                    tokio::spawn(async move {
+                                        sc.send_now_playing(&s, &c).await;
+                                    });
                                 }
                             }
 
-                            // Discord Rich Presence
                             let disc_cfg: DiscordPluginConfig = cfg.plugin_config("discord");
                             if disc_cfg.enabled && !self.smoke_mode {
                                 let _ = discord_client
@@ -269,14 +332,15 @@ impl PluginRuntimeManager {
                                     .await;
                             }
 
-                            // Tuna OBS / Lumia Stream
                             let tuna_cfg: TunaObsConfig = cfg.plugin_config("tuna-obs");
-                            if tuna_cfg.enabled {
-                                integrations::push_tuna_obs(&self.http, &tuna_cfg, &song, snap.is_playing, snap.elapsed_seconds).await;
+                            if tuna_cfg.enabled && tuna_skip_until.is_none_or(|t| tokio::time::Instant::now() >= t) {
+                                let ok = integrations::push_tuna_obs(&self.http, &tuna_cfg, &song, snap.is_playing, snap.elapsed_seconds).await;
+                                update_integration_backoff(ok, &mut tuna_failures, &mut tuna_skip_until);
                             }
                             let lumia_cfg: LumiaStreamConfig = cfg.plugin_config("lumiastream");
-                            if lumia_cfg.enabled {
-                                integrations::push_lumiastream(&self.http, &lumia_cfg, &song, snap.is_playing).await;
+                            if lumia_cfg.enabled && lumia_skip_until.is_none_or(|t| tokio::time::Instant::now() >= t) {
+                                let ok = integrations::push_lumiastream(&self.http, &lumia_cfg, &song, snap.is_playing).await;
+                                update_integration_backoff(ok, &mut lumia_failures, &mut lumia_skip_until);
                             }
                         }
                         Ok(PlayerEvent::PlayerStateChanged { is_playing, position }) => {
@@ -295,12 +359,14 @@ impl PluginRuntimeManager {
                                         .await;
                                 }
                                 let tuna_cfg: TunaObsConfig = cfg.plugin_config("tuna-obs");
-                                if tuna_cfg.enabled {
-                                    integrations::push_tuna_obs(&self.http, &tuna_cfg, song, is_playing, position).await;
+                                if tuna_cfg.enabled && tuna_skip_until.is_none_or(|t| tokio::time::Instant::now() >= t) {
+                                    let ok = integrations::push_tuna_obs(&self.http, &tuna_cfg, song, is_playing, position).await;
+                                    update_integration_backoff(ok, &mut tuna_failures, &mut tuna_skip_until);
                                 }
                                 let lumia_cfg: LumiaStreamConfig = cfg.plugin_config("lumiastream");
-                                if lumia_cfg.enabled {
-                                    integrations::push_lumiastream(&self.http, &lumia_cfg, song, is_playing).await;
+                                if lumia_cfg.enabled && lumia_skip_until.is_none_or(|t| tokio::time::Instant::now() >= t) {
+                                    let ok = integrations::push_lumiastream(&self.http, &lumia_cfg, song, is_playing).await;
+                                    update_integration_backoff(ok, &mut lumia_failures, &mut lumia_skip_until);
                                 }
                             }
                         }
@@ -313,7 +379,11 @@ impl PluginRuntimeManager {
                                     && scrobble_tracker.on_position(position, song, &scrob_cfg)
                                 {
                                     info!("Scrobbling '{}' by '{}'", song.title, song.artist);
-                                    scrobbler_client.send_scrobble(song, &scrob_cfg).await;
+                                    let sc = Arc::clone(&scrobbler_client);
+                                    let s = song.clone();
+                                    tokio::spawn(async move {
+                                        sc.send_scrobble(&s, &scrob_cfg).await;
+                                    });
                                 }
                             }
                         }
@@ -322,7 +392,7 @@ impl PluginRuntimeManager {
                         Err(_) => break,
                     }
                 }
-                _ = ticker.tick() => {
+                _ = discord_tick.tick(), if disc_enabled || discord_client.is_connected() => {
                     let cfg = self.config_store.get();
                     let disc_cfg: DiscordPluginConfig = cfg.plugin_config("discord");
                     if !disc_cfg.enabled {
@@ -330,9 +400,6 @@ impl PluginRuntimeManager {
                             let _ = discord_client.send_activity(None, false, 0.0, &disc_cfg).await;
                             discord_client.disconnect();
                         }
-                        continue;
-                    }
-                    if self.smoke_mode {
                         continue;
                     }
                     if disc_cfg.activity_timeout_enabled
@@ -343,7 +410,10 @@ impl PluginRuntimeManager {
                         paused_since = None;
                         continue;
                     }
-                    if !discord_client.is_connected() && disc_cfg.auto_reconnect {
+                    if !discord_client.is_connected()
+                        && disc_cfg.auto_reconnect
+                        && discord_client.can_attempt_reconnect()
+                    {
                         let snap = self.player.snapshot().await;
                         if let Some(song) = &snap.current_song {
                             let _ = discord_client
@@ -353,6 +423,23 @@ impl PluginRuntimeManager {
                     }
                 }
             }
+        }
+    }
+}
+
+fn update_integration_backoff(
+    ok: bool,
+    failures: &mut u32,
+    skip_until: &mut Option<tokio::time::Instant>,
+) {
+    if ok {
+        *failures = 0;
+        *skip_until = None;
+    } else {
+        *failures = failures.saturating_add(1);
+        if *failures >= 3 {
+            let secs = (5u64 << (*failures - 3).min(4)).min(60);
+            *skip_until = Some(tokio::time::Instant::now() + Duration::from_secs(secs));
         }
     }
 }

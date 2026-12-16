@@ -1,7 +1,17 @@
 use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
+use tokio::sync::Semaphore;
 use tracing::{info, warn};
+
+static DOWNLOAD_SEM: OnceLock<Semaphore> = OnceLock::new();
+
+fn download_semaphore() -> &'static Semaphore {
+    DOWNLOAD_SEM.get_or_init(|| Semaphore::new(2))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
@@ -100,11 +110,32 @@ pub async fn download_with_yt_dlp(
     if !is_valid_video_id(video_id) {
         return Err("invalid videoId".to_string());
     }
-    let folder = PathBuf::from(&cfg.download_folder);
-    std::fs::create_dir_all(&folder).map_err(|e| format!("failed to create folder: {e}"))?;
+    let _permit = download_semaphore()
+        .acquire()
+        .await
+        .map_err(|_| "downloader shut down".to_string())?;
 
-    let base_name = render_filename(&cfg.template, artist, title);
-    let output_template = folder.join(format!("{base_name}.%(ext)s"));
+    let folder_str = if cfg.download_folder.trim().is_empty() {
+        DownloaderConfig::default().download_folder
+    } else {
+        cfg.download_folder.trim().to_string()
+    };
+    let folder = PathBuf::from(&folder_str);
+    let folder_for_create = folder.clone();
+    tokio::task::spawn_blocking(move || std::fs::create_dir_all(&folder_for_create))
+        .await
+        .map_err(|e| format!("failed to join create_dir_all task: {e}"))?
+        .map_err(|e| format!("failed to create folder: {e}"))?;
+
+    let mut base_name = render_filename(&cfg.template, artist, title);
+    let max_stem = 240usize
+        .saturating_sub(folder.to_string_lossy().chars().count())
+        .saturating_sub(16)
+        .clamp(24, 180);
+    if base_name.chars().count() > max_stem {
+        base_name = base_name.chars().take(max_stem).collect();
+    }
+    let output_file_tpl = format!("{base_name}.%(ext)s");
     let url = format!("https://music.youtube.com/watch?v={}", video_id.trim());
 
     let fmt = match cfg.format.as_str() {
@@ -115,30 +146,55 @@ pub async fn download_with_yt_dlp(
     let mut cmd = tokio::process::Command::new("yt-dlp");
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let output = cmd
-        .args([
-            "--no-playlist",
-            "--extract-audio",
-            "--audio-format",
-            fmt,
-            "--embed-thumbnail",
-            "--add-metadata",
-            "-o",
-            &output_template.to_string_lossy(),
-            &url,
-        ])
-        .output()
-        .await
-        .map_err(|e| format!("yt-dlp not available on PATH: {e}"))?;
+    cmd.kill_on_drop(true);
+    cmd.stdout(std::process::Stdio::null());
+    cmd.stderr(std::process::Stdio::piped());
+    cmd.arg("--no-playlist")
+        .arg("--extract-audio")
+        .arg("--audio-format")
+        .arg(fmt)
+        .arg("--embed-thumbnail")
+        .arg("--add-metadata")
+        .arg("-P")
+        .arg(folder.as_os_str())
+        .arg("-o")
+        .arg(&output_file_tpl)
+        .arg(&url);
 
-    if output.status.success() {
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("yt-dlp not available on PATH: {e}"))?;
+    let stderr_pipe = child.stderr.take();
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe {
+            let _ = pipe.take(64 * 1024).read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
+    let wait_res = tokio::time::timeout(Duration::from_secs(600), child.wait()).await;
+    let status = match wait_res {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            let _ = child.kill().await;
+            return Err(format!("yt-dlp wait failed: {e}"));
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            return Err("yt-dlp timed out after 10 minutes".to_string());
+        }
+    };
+
+    if status.success() {
         let final_path = folder.join(format!("{base_name}.{fmt}"));
         info!("Downloaded track to {:?}", final_path);
         Ok(final_path)
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr_bytes = stderr_task.await.unwrap_or_default();
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         warn!("yt-dlp failed: {}", stderr);
-        Err(format!("yt-dlp exited with {}: {}", output.status, stderr))
+        Err(format!("yt-dlp exited with {}: {}", status, stderr))
     }
 }
 
