@@ -63,6 +63,7 @@ impl AppMenuBar {
         let opt_defs: &[(&'static str, &'static str, bool)] = &[
             ("alwaysOnTop", "menu.always_on_top", cfg.options.always_on_top),
             ("tray", "menu.tray", cfg.options.tray),
+            ("startMinimized", "menu.start_minimized", !cfg.options.app_visible),
             ("startAtLogin", "menu.start_at_login", cfg.options.start_at_login),
             ("resumeOnStart", "menu.resume_on_start", cfg.options.resume_on_start),
             (
@@ -166,6 +167,9 @@ impl AppMenuBar {
         }
         if let Some(c) = self.option_checks.get("tray") {
             c.set_checked(cfg.options.tray);
+        }
+        if let Some(c) = self.option_checks.get("startMinimized") {
+            c.set_checked(!cfg.options.app_visible);
         }
         if let Some(c) = self.option_checks.get("startAtLogin") {
             c.set_checked(cfg.options.start_at_login);

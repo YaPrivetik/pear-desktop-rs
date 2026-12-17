@@ -256,6 +256,12 @@ struct SearchPayload {
     query: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlayPlaylistPayload {
+    playlist_id: String,
+}
+
 pub fn build_router(state: ApiState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -276,6 +282,7 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/api/v1/plugins", get(get_plugins_handler))
         .route("/api/v1/previous", post(previous_handler))
         .route("/api/v1/next", post(next_handler))
+        .route("/api/v1/play-playlist", post(play_playlist_handler))
         .route("/api/v1/play", post(play_handler))
         .route("/api/v1/pause", post(pause_handler))
         .route("/api/v1/toggle-play", post(toggle_play_handler))
@@ -363,7 +370,21 @@ async fn get_song_handler(
     check_auth(&headers, &state)?;
     let snap = state.player.snapshot().await;
     match snap.current_song {
-        Some(song) => Ok(Json(song).into_response()),
+        Some(song) => {
+            let mut val = serde_json::to_value(&song).unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                let elapsed_ms = if snap.elapsed_seconds.is_finite() && snap.elapsed_seconds > 0.0 {
+                    (snap.elapsed_seconds * 1000.0).round() as u64
+                } else {
+                    0
+                };
+                obj.insert(
+                    "elapsedMilliseconds".to_string(),
+                    serde_json::Value::Number(elapsed_ms.into()),
+                );
+            }
+            Ok(Json(val).into_response())
+        }
         None => Ok(StatusCode::NO_CONTENT.into_response()),
     }
 }
@@ -478,6 +499,27 @@ async fn pause_handler(
 ) -> Result<StatusCode, StatusCode> {
     check_auth(&headers, &state)?;
     Ok(dispatch_cmd(&state, PlayerControlCommand::Pause))
+}
+
+async fn play_playlist_handler(
+    headers: HeaderMap,
+    State(state): State<Arc<ApiState>>,
+    Json(payload): Json<PlayPlaylistPayload>,
+) -> Result<StatusCode, StatusCode> {
+    check_auth(&headers, &state)?;
+    reject_browser_origin(&headers)?;
+    let pid = payload.playlist_id.trim();
+    let valid = (2..=128).contains(&pid.len())
+        && pid
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !valid {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(dispatch_cmd(
+        &state,
+        PlayerControlCommand::PlayPlaylist(pid.to_string()),
+    ))
 }
 
 async fn toggle_play_handler(

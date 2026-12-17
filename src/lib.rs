@@ -6,3 +6,4 @@ pub mod i18n;
 pub mod ipc;
 pub mod plugins;
 pub mod song_info;
+pub mod updater;

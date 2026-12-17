@@ -135,6 +135,47 @@ pub struct LyricsClient {
     cache: Arc<RwLock<HashMap<String, LyricsResult>>>,
 }
 
+/// Strips common YouTube video suffixes like `(Official Video)` or `[4K]` for cleaner lyrics search.
+pub fn clean_track_title(raw: &str) -> String {
+    const TAGS: &[&str] = &[
+        "(official music video)",
+        "[official music video]",
+        "(official video)",
+        "[official video]",
+        "(official audio)",
+        "[official audio]",
+        "(lyric video)",
+        "[lyric video]",
+        "(lyrics)",
+        "[lyrics]",
+        "(audio)",
+        "[audio]",
+        "(visualizer)",
+        "[visualizer]",
+        "(hd)",
+        "[hd]",
+        "(4k)",
+        "[4k]",
+    ];
+    let mut s = raw.trim().to_string();
+    loop {
+        let lower = s.to_ascii_lowercase();
+        let mut stripped = false;
+        for tag in TAGS {
+            if lower.ends_with(tag) {
+                let new_len = s.len().saturating_sub(tag.len());
+                s = s[..new_len].trim_end().to_string();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    s
+}
+
 impl LyricsClient {
     pub fn new(http: reqwest::Client) -> Self {
         Self {
@@ -191,10 +232,12 @@ impl LyricsClient {
             }
         } else if resp.status() == reqwest::StatusCode::NOT_FOUND {
             if cfg.show_lyrics_even_if_inexact {
+                let cleaned = clean_track_title(title);
+                let search_title = if cleaned.is_empty() { title } else { cleaned.as_str() };
                 let search_resp = self
                     .http
                     .get(format!("{base}/api/search"))
-                    .query(&[("track_name", title), ("artist_name", artist)])
+                    .query(&[("track_name", search_title), ("artist_name", artist)])
                     .send()
                     .await
                     .map_err(|e| format!("LRCLIB search failed: {e}"))?;
@@ -302,5 +345,21 @@ mod tests {
         assert_eq!(lines[1].text, "Chorus line");
         assert!((lines[2].time_secs - 15.625).abs() < 1e-6);
         assert!((lines[3].time_secs - 25.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn clean_track_title_strips_youtube_video_suffixes() {
+        assert_eq!(
+            clean_track_title("Midnight City (Official Video) [4K]"),
+            "Midnight City"
+        );
+        assert_eq!(
+            clean_track_title("Song Name (Lyric Video)"),
+            "Song Name"
+        );
+        assert_eq!(
+            clean_track_title("Normal Song (Live at Wembley)"),
+            "Normal Song (Live at Wembley)"
+        );
     }
 }

@@ -16,6 +16,14 @@ pub struct ShortcutMapping {
     pub next: String,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ShortcutError {
+    pub action: String,
+    pub accelerator: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ShortcutsConfig {
@@ -137,6 +145,7 @@ fn finite_duration(secs: f64) -> Option<std::time::Duration> {
 pub struct GlobalShortcutsBridge {
     manager: Option<GlobalHotKeyManager>,
     registered: Vec<(HotKey, PlayerControlCommand)>,
+    last_errors: Vec<ShortcutError>,
 }
 
 impl Default for GlobalShortcutsBridge {
@@ -157,7 +166,12 @@ impl GlobalShortcutsBridge {
         Self {
             manager,
             registered: Vec::new(),
+            last_errors: Vec::new(),
         }
+    }
+
+    pub fn last_errors(&self) -> &[ShortcutError] {
+        &self.last_errors
     }
 
     pub fn unregister_all(&mut self) {
@@ -170,30 +184,53 @@ impl GlobalShortcutsBridge {
         }
     }
 
-    pub fn apply_config(&mut self, cfg: &ShortcutsConfig) {
+    pub fn apply_config(&mut self, cfg: &ShortcutsConfig) -> Vec<ShortcutError> {
         self.unregister_all();
-        let Some(manager) = self.manager.as_ref() else {
-            return;
-        };
+        self.last_errors.clear();
         if !cfg.enabled {
-            return;
+            return Vec::new();
         }
 
         let pairs = [
-            (&cfg.global.previous, PlayerControlCommand::Previous),
-            (&cfg.global.play_pause, PlayerControlCommand::TogglePlay),
-            (&cfg.global.next, PlayerControlCommand::Next),
+            ("previous", &cfg.global.previous, PlayerControlCommand::Previous),
+            ("playPause", &cfg.global.play_pause, PlayerControlCommand::TogglePlay),
+            ("next", &cfg.global.next, PlayerControlCommand::Next),
         ];
-        for (spec, cmd) in pairs {
-            if let Some(hk) = parse_accelerator(spec) {
-                if let Err(e) = manager.register(hk) {
-                    warn!("Failed to register global hotkey '{}': {}", spec, e);
-                } else {
-                    debug!("Registered global hotkey '{}'", spec);
-                    self.registered.push((hk, cmd));
-                }
+
+        for (action, spec, cmd) in pairs {
+            let trimmed = spec.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some(hk) = parse_accelerator(trimmed) else {
+                self.last_errors.push(ShortcutError {
+                    action: action.to_string(),
+                    accelerator: trimmed.to_string(),
+                    reason: "Invalid shortcut syntax".to_string(),
+                });
+                continue;
+            };
+            let Some(manager) = self.manager.as_ref() else {
+                self.last_errors.push(ShortcutError {
+                    action: action.to_string(),
+                    accelerator: trimmed.to_string(),
+                    reason: "Global hotkey manager unavailable".to_string(),
+                });
+                continue;
+            };
+            if let Err(e) = manager.register(hk) {
+                warn!("Failed to register global hotkey '{}': {}", trimmed, e);
+                self.last_errors.push(ShortcutError {
+                    action: action.to_string(),
+                    accelerator: trimmed.to_string(),
+                    reason: format!("Registration failed: {e}"),
+                });
+            } else {
+                debug!("Registered global hotkey '{}'", trimmed);
+                self.registered.push((hk, cmd));
             }
         }
+        self.last_errors.clone()
     }
 
     pub fn command_for_event(&self, event: &GlobalHotKeyEvent) -> Option<PlayerControlCommand> {
@@ -316,5 +353,29 @@ mod tests {
         assert_ne!(hk2.id(), hk3.id());
         assert!(parse_accelerator("").is_none());
         assert!(parse_accelerator("Ctrl+UnknownKey999").is_none());
+    }
+
+    #[test]
+    fn invalid_accelerator_reports_shortcut_error() {
+        let mut bridge = GlobalShortcutsBridge {
+            manager: None,
+            registered: Vec::new(),
+            last_errors: Vec::new(),
+        };
+        let cfg = ShortcutsConfig {
+            enabled: true,
+            override_media_keys: false,
+            global: ShortcutMapping {
+                previous: "Ctrl+NotAKey".to_string(),
+                play_pause: String::new(),
+                next: String::new(),
+            },
+            local: ShortcutMapping::default(),
+        };
+        let errs = bridge.apply_config(&cfg);
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].action, "previous");
+        assert_eq!(errs[0].accelerator, "Ctrl+NotAKey");
+        assert!(errs[0].reason.contains("Invalid"));
     }
 }

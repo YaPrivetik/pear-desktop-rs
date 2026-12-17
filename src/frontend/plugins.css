@@ -79,6 +79,28 @@
   transition: opacity 0.18s ease, transform 0.18s ease;
 }
 
+.pear-toast--action {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.pear-toast-btn {
+  padding: 3px 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(122, 229, 130, 0.45);
+  background: rgba(122, 229, 130, 0.16);
+  color: #b7f5bc;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pear-toast-btn:hover {
+  background: rgba(122, 229, 130, 0.28);
+}
+
 .pear-toast.visible {
   opacity: 1;
   transform: translateY(0);
@@ -100,8 +122,27 @@
   top: 0;
   height: 100%;
   background: #00d400;
-  opacity: 0.78;
+  opacity: 0.84;
   border-radius: 2px;
+}
+
+.pear-sb-seg[data-category="sponsor"] { background: #00d400; }
+.pear-sb-seg[data-category="intro"] { background: #00ffff; }
+.pear-sb-seg[data-category="outro"] { background: #3b82f6; }
+.pear-sb-seg[data-category="interaction"] { background: #cc00ff; }
+.pear-sb-seg[data-category="selfpromo"] { background: #facc15; }
+.pear-sb-seg[data-category="music_offtopic"] { background: #f97316; }
+.pear-sb-seg[data-category="preview"] { background: #38bdf8; }
+
+.pear-ab-range {
+  position: absolute;
+  top: -1px;
+  height: 6px;
+  background: rgba(122, 229, 130, 0.55);
+  border-left: 2px solid #7ae582;
+  border-right: 2px solid #7ae582;
+  pointer-events: none;
+  z-index: 16;
 }
 
 /* Synced Lyrics Panel */
@@ -109,19 +150,31 @@
   position: fixed;
   right: 20px;
   bottom: 96px;
-  width: 340px;
-  max-height: 420px;
+  width: 360px;
+  height: 400px;
+  min-width: 260px;
+  min-height: 220px;
+  max-width: 90vw;
+  max-height: 80vh;
+  resize: both;
   display: flex;
   flex-direction: column;
   border-radius: 14px;
-  background: rgba(16, 17, 21, 0.92);
-  backdrop-filter: blur(18px);
+  background: rgba(16, 17, 21, 0.94);
   border: 1px solid rgba(255, 255, 255, 0.14);
   box-shadow: 0 18px 46px rgba(0, 0, 0, 0.55);
   color: #f1f3f6;
   z-index: 99980;
   overflow: hidden;
   font-family: system-ui, -apple-system, Segoe UI, sans-serif;
+}
+
+#pear-lyrics-panel.docked {
+  right: 12px;
+  top: 72px;
+  bottom: 84px;
+  height: auto;
+  resize: none;
 }
 
 #pear-lyrics-panel.hidden {
@@ -132,12 +185,25 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 10px 14px;
+  gap: 6px;
+  padding: 8px 12px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   font-size: 12px;
   font-weight: 600;
   letter-spacing: 0.02em;
   color: #b7f5bc;
+  cursor: move;
+  user-select: none;
+}
+
+#pear-lyrics-panel.docked .pear-lyrics-header {
+  cursor: default;
+}
+
+.pear-lyrics-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .pear-lyrics-body {
@@ -255,4 +321,239 @@ html.pear-hidden *::after {
 
 html.pear-hidden ytmusic-player-page::before {
   display: none !important;
+}
+
+/* Popover */
+.pear-popover {
+  position: fixed;
+  z-index: 99992;
+  min-width: 220px;
+  max-width: 300px;
+  padding: 10px;
+  border-radius: 12px;
+  background: #16181d;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.6);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  color: #f3f4f6;
+  font-family: system-ui, -apple-system, Segoe UI, sans-serif;
+  font-size: 12px;
+}
+
+.pear-popover-title {
+  font-weight: 700;
+  color: #b7f5bc;
+  font-size: 12px;
+}
+
+.pear-popover-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pear-popover-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 160px;
+  overflow-y: auto;
+}
+
+/* Mini Player */
+html.pear-mini-player body > *:not(#pear-mini-player):not(#pear-toast-banner) {
+  display: none !important;
+}
+
+#pear-mini-player {
+  position: fixed;
+  inset: 0;
+  z-index: 99990;
+  background: #111317;
+  color: #f3f4f6;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 10px 12px;
+  font-family: system-ui, -apple-system, Segoe UI, sans-serif;
+  box-sizing: border-box;
+}
+
+.pear-mini-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.pear-mini-art {
+  width: 56px;
+  height: 56px;
+  border-radius: 8px;
+  object-fit: cover;
+  background: #1f242d;
+  flex-shrink: 0;
+}
+
+.pear-mini-meta {
+  flex: 1;
+  min-width: 0;
+}
+
+.pear-mini-title {
+  font-size: 13px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pear-mini-artist {
+  font-size: 11px;
+  color: #9ca3af;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: 2px;
+}
+
+.pear-mini-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.pear-mini-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: #f3f4f6;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.pear-mini-btn--primary {
+  background: rgba(122, 229, 130, 0.2);
+  border-color: rgba(122, 229, 130, 0.45);
+  color: #b7f5bc;
+}
+
+.pear-mini-bottom {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pear-mini-time {
+  font-size: 10px;
+  color: #9ca3af;
+  font-variant-numeric: tabular-nums;
+}
+
+.pear-mini-seek {
+  flex: 1;
+  min-width: 60px;
+}
+
+.pear-mini-vol {
+  width: 58px;
+}
+
+/* Command Palette */
+.pear-cmd-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100000;
+  background: rgba(6, 7, 10, 0.68);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: 12vh;
+  font-family: system-ui, -apple-system, Segoe UI, sans-serif;
+}
+
+.pear-cmd-overlay.hidden {
+  display: none;
+}
+
+.pear-cmd-box {
+  width: min(560px, 92vw);
+  background: #14161a;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 12px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pear-cmd-list {
+  max-height: 320px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pear-cmd-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #f3f4f6;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.pear-cmd-item:hover,
+.pear-cmd-item.selected {
+  background: rgba(122, 229, 130, 0.14);
+  border-color: rgba(122, 229, 130, 0.35);
+}
+
+.pear-cmd-empty {
+  padding: 12px;
+  text-align: center;
+  color: #9ca3af;
+  font-size: 12px;
+}
+
+.pear-nav-btn:focus-visible,
+.pear-pill-btn:focus-visible,
+.pear-toast-btn:focus-visible,
+.pear-mini-btn:focus-visible,
+.pear-cmd-item:focus-visible {
+  outline: 2px solid #7ae582;
+  outline-offset: 2px;
+}
+
+.pear-playlist-search-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pear-toast,
+  .pear-lyric-line,
+  .pear-nav-btn {
+    transition: none !important;
+  }
 }

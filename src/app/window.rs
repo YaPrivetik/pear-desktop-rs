@@ -615,6 +615,17 @@ pub fn run(args: CliArgs) -> i32 {
     );
     plugin_mgr.start();
 
+    if !args.smoke_test {
+        crate::updater::cleanup_old_executable();
+        if cfg.options.auto_updates {
+            let mgr = Arc::clone(&plugin_mgr);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                mgr.check_for_updates(false).await;
+            });
+        }
+    }
+
     if args.api_only {
         info!("Running in --api-only headless mode");
         tokio::spawn(async move {
@@ -768,8 +779,9 @@ pub fn run(args: CliArgs) -> i32 {
 
     let mut shortcuts_bridge = GlobalShortcutsBridge::new();
     let shortcuts_cfg: ShortcutsConfig = cfg.plugin_config("shortcuts");
+    let mut initial_shortcut_errors = Vec::new();
     if !args.smoke_test {
-        shortcuts_bridge.apply_config(&shortcuts_cfg);
+        initial_shortcut_errors = shortcuts_bridge.apply_config(&shortcuts_cfg);
     }
 
     let mut media_controls = if !args.smoke_test && cfg.is_plugin_enabled("taskbar-mediacontrol") {
@@ -903,6 +915,7 @@ pub fn run(args: CliArgs) -> i32 {
     }
 
     let mut api_bound_addr: Option<SocketAddr> = None;
+    let mut mini_player_restore: Option<MiniPlayerRestore> = None;
     let mut smoke_triggered = false;
     let mut last_geometry_save: Option<std::time::Instant> = None;
     let mut geometry_dirty = false;
@@ -960,7 +973,9 @@ pub fn run(args: CliArgs) -> i32 {
                     WindowEvent::CloseRequested => {
                         let cur_cfg = config_store.get();
                         if cur_cfg.options.tray && tray.is_some() && !args.smoke_test {
-                            save_window_geometry(&window, &config_store);
+                            if mini_player_restore.is_none() {
+                                save_window_geometry(&window, &config_store);
+                            }
                             geometry_dirty = false;
                             set_window_and_webview_visible(
                                 &window,
@@ -972,7 +987,7 @@ pub fn run(args: CliArgs) -> i32 {
                         } else {
                             run_cleanup(
                                 &mut cleanup_done,
-                                !args.smoke_test,
+                                !args.smoke_test && mini_player_restore.is_none(),
                                 &window,
                                 &config_store,
                                 &mut shortcuts_bridge,
@@ -983,10 +998,13 @@ pub fn run(args: CliArgs) -> i32 {
                             *control_flow = ControlFlow::Exit;
                         }
                     }
+                    WindowEvent::Focused(focused) => {
+                        plugin_mgr.set_window_focused(focused);
+                    }
                     WindowEvent::Resized(_)
                     | WindowEvent::Moved(_)
                     | WindowEvent::ScaleFactorChanged { .. }
-                        if !args.smoke_test =>
+                        if !args.smoke_test && mini_player_restore.is_none() =>
                     {
                         geometry_dirty = true;
                         if last_geometry_save
@@ -1003,6 +1021,7 @@ pub fn run(args: CliArgs) -> i32 {
                 Event::UserEvent(user_ev) => match user_ev {
                     UserEvent::IpcRaw(raw) => match serde_json::from_str::<FrontendMessage>(&raw) {
                         Ok(msg) => {
+                            let is_bridge_ready = matches!(msg, FrontendMessage::BridgeReady { .. });
                             handle_frontend_message(
                                 msg,
                                 &window,
@@ -1017,12 +1036,20 @@ pub fn run(args: CliArgs) -> i32 {
                                 &cmd_tx,
                                 &proxy,
                                 &mut diet,
+                                &mut mini_player_restore,
                                 args.smoke_test,
                                 &mut smoke_triggered,
                                 api_bound_addr,
                                 &mut exit_code,
                                 control_flow,
                             );
+                            if is_bridge_ready && !initial_shortcut_errors.is_empty() {
+                                push_runtime_status(
+                                    &webview,
+                                    &mut diet,
+                                    serde_json::json!({ "shortcutErrors": initial_shortcut_errors }),
+                                );
+                            }
                         }
                         Err(e) => warn!("Malformed IPC message: {} ({})", e, raw),
                     },
@@ -1050,16 +1077,111 @@ pub fn run(args: CliArgs) -> i32 {
                             );
                             eval_script_resuming(&webview, &js, &mut diet);
                         }
-                        BackendNotification::DownloadFinished { ok, message } => {
-                            let msg_js =
-                                serde_json::to_string(&message).unwrap_or_else(|_| "\"\"".into());
+                        BackendNotification::DownloadProgress {
+                            video_id,
+                            title,
+                            percent,
+                            status,
+                        } => {
+                            let vid_js =
+                                serde_json::to_string(&video_id).unwrap_or_else(|_| "\"\"".into());
+                            let title_js =
+                                serde_json::to_string(&title).unwrap_or_else(|_| "\"\"".into());
+                            let st_js =
+                                serde_json::to_string(&status).unwrap_or_else(|_| "\"\"".into());
                             let js = format!(
-                                "if (window.__PEAR_CONTROL__) window.__PEAR_CONTROL__.onDownloadFinished({ok}, {msg_js});"
+                                "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.onDownloadProgress) window.__PEAR_CONTROL__.onDownloadProgress({vid_js}, {title_js}, {percent}, {st_js});"
                             );
                             eval_script_resuming(&webview, &js, &mut diet);
                         }
-                        BackendNotification::ApiServerBound(addr) => {
-                            api_bound_addr = addr;
+                        BackendNotification::DownloadFinished {
+                            video_id,
+                            ok,
+                            message,
+                        } => {
+                            let vid_js =
+                                serde_json::to_string(&video_id).unwrap_or_else(|_| "\"\"".into());
+                            let msg_js =
+                                serde_json::to_string(&message).unwrap_or_else(|_| "\"\"".into());
+                            let js = format!(
+                                "if (window.__PEAR_CONTROL__) {{ window.__PEAR_CONTROL__.onDownloadFinished({ok}, {msg_js}, {vid_js}); }}"
+                            );
+                            eval_script_resuming(&webview, &js, &mut diet);
+                        }
+                        BackendNotification::ApiServerStatus { bound_addr, error } => {
+                            api_bound_addr = bound_addr;
+                            let patch = serde_json::json!({
+                                "apiServer": {
+                                    "boundAddr": bound_addr.map(|a| a.to_string()),
+                                    "error": error,
+                                }
+                            });
+                            push_runtime_status(&webview, &mut diet, patch);
+                        }
+                        BackendNotification::ScrobbleStatus { ok, message } => {
+                            let patch = serde_json::json!({
+                                "lastScrobble": {
+                                    "ok": ok,
+                                    "message": message,
+                                }
+                            });
+                            push_runtime_status(&webview, &mut diet, patch);
+                        }
+                        BackendNotification::HistoryData { entries, total } => {
+                            let payload = serde_json::json!({
+                                "entries": entries,
+                                "total": total,
+                            });
+                            let p_js =
+                                serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+                            let js = format!(
+                                "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.onHistoryData) window.__PEAR_CONTROL__.onHistoryData({p_js});"
+                            );
+                            eval_script_resuming(&webview, &js, &mut diet);
+                        }
+                        BackendNotification::Toast {
+                            message,
+                            duration_ms,
+                        } => {
+                            let msg_js =
+                                serde_json::to_string(&message).unwrap_or_else(|_| "\"\"".into());
+                            let js = format!(
+                                "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.showToast) window.__PEAR_CONTROL__.showToast({msg_js}, {duration_ms});"
+                            );
+                            eval_script_resuming(&webview, &js, &mut diet);
+                        }
+                        BackendNotification::UpdateStatus {
+                            checking,
+                            available,
+                            error,
+                            manual,
+                        } => {
+                            let payload = serde_json::json!({
+                                "checking": checking,
+                                "available": available,
+                                "error": error,
+                                "manual": manual,
+                            });
+                            let p_js =
+                                serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+                            let js = format!(
+                                "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.onUpdateStatus) window.__PEAR_CONTROL__.onUpdateStatus({p_js});"
+                            );
+                            eval_script_resuming(&webview, &js, &mut diet);
+                        }
+                        BackendNotification::RestartForUpdate(exe_path) => {
+                            run_cleanup(
+                                &mut cleanup_done,
+                                !args.smoke_test && mini_player_restore.is_none(),
+                                &window,
+                                &config_store,
+                                &mut shortcuts_bridge,
+                                &mut media_controls,
+                                &mut tray,
+                                &mut instance_guard,
+                            );
+                            let _ = std::process::Command::new(&exe_path).spawn();
+                            *control_flow = ControlFlow::Exit;
                         }
                     },
 
@@ -1068,7 +1190,7 @@ pub fn run(args: CliArgs) -> i32 {
                             if matches!(action, MenuAction::Quit) {
                                 run_cleanup(
                                     &mut cleanup_done,
-                                    !args.smoke_test,
+                                    !args.smoke_test && mini_player_restore.is_none(),
                                     &window,
                                     &config_store,
                                     &mut shortcuts_bridge,
@@ -1127,10 +1249,30 @@ pub fn run(args: CliArgs) -> i32 {
                                         &mut diet,
                                     );
                                 }
+                                TrayAction::Like => {
+                                    handle_control_cmd(
+                                        PlayerControlCommand::Like,
+                                        &window,
+                                        &webview,
+                                        &config_store,
+                                        &mut diet,
+                                    );
+                                }
+                                TrayAction::Dislike => {
+                                    handle_control_cmd(
+                                        PlayerControlCommand::Dislike,
+                                        &window,
+                                        &webview,
+                                        &config_store,
+                                        &mut diet,
+                                    );
+                                }
                                 TrayAction::ShowHide => {
                                     let show = !(window.is_visible() && !window.is_minimized());
                                     if !show {
-                                        save_window_geometry(&window, &config_store);
+                                        if mini_player_restore.is_none() {
+                                            save_window_geometry(&window, &config_store);
+                                        }
                                         geometry_dirty = false;
                                     }
                                     set_window_and_webview_visible(
@@ -1160,7 +1302,7 @@ pub fn run(args: CliArgs) -> i32 {
                                 TrayAction::Quit => {
                                     run_cleanup(
                                         &mut cleanup_done,
-                                        !args.smoke_test,
+                                        !args.smoke_test && mini_player_restore.is_none(),
                                         &window,
                                         &config_store,
                                         &mut shortcuts_bridge,
@@ -1187,7 +1329,9 @@ pub fn run(args: CliArgs) -> i32 {
                         } else {
                             let show = !(window.is_visible() && !window.is_minimized());
                             if !show {
-                                save_window_geometry(&window, &config_store);
+                                if mini_player_restore.is_none() {
+                                    save_window_geometry(&window, &config_store);
+                                }
                                 geometry_dirty = false;
                             }
                             set_window_and_webview_visible(
@@ -1288,7 +1432,7 @@ pub fn run(args: CliArgs) -> i32 {
                     }
                 },
 
-                Event::MainEventsCleared if geometry_dirty => {
+                Event::MainEventsCleared if geometry_dirty && mini_player_restore.is_none() => {
                     let due_now = last_geometry_save
                         .is_none_or(|t| t.elapsed() >= Duration::from_millis(500));
                     if due_now {
@@ -1304,7 +1448,7 @@ pub fn run(args: CliArgs) -> i32 {
                 Event::LoopDestroyed => {
                     run_cleanup(
                         &mut cleanup_done,
-                        !args.smoke_test,
+                        !args.smoke_test && mini_player_restore.is_none(),
                         &window,
                         &config_store,
                         &mut shortcuts_bridge,
@@ -1320,7 +1464,7 @@ pub fn run(args: CliArgs) -> i32 {
 
         run_cleanup(
             &mut cleanup_done,
-            !args.smoke_test,
+            !args.smoke_test && mini_player_restore.is_none(),
             &window,
             &config_store,
             &mut shortcuts_bridge,
@@ -1353,6 +1497,7 @@ fn handle_frontend_message(
     cmd_tx: &mpsc::Sender<PlayerControlCommand>,
     proxy: &EventLoopProxy<UserEvent>,
     diet: &mut TrayDietState,
+    mini_player_restore: &mut Option<MiniPlayerRestore>,
     smoke_test: bool,
     smoke_triggered: &mut bool,
     api_bound_addr: Option<SocketAddr>,
@@ -1534,6 +1679,163 @@ fn handle_frontend_message(
                 mgr.download_song(video_id, title, artist).await;
             });
         }
+        FrontendMessage::PickDownloadFolder => {
+            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                let path_str = dir.to_string_lossy().into_owned();
+                config_store.update(|c| {
+                    c.merge_plugin_patch(
+                        "downloader",
+                        &serde_json::json!({ "downloadFolder": path_str }),
+                    );
+                });
+                sync_frontend_config(webview, config_store, diet);
+            }
+        }
+        FrontendMessage::CancelDownload { video_id } => {
+            let mgr = Arc::clone(plugin_mgr);
+            tokio::spawn(async move {
+                mgr.cancel_download(&video_id).await;
+            });
+        }
+        FrontendMessage::LastFmStartAuth => {
+            let mgr = Arc::clone(plugin_mgr);
+            tokio::spawn(async move {
+                mgr.start_lastfm_auth().await;
+            });
+        }
+        FrontendMessage::LastFmFinishAuth => {
+            let mgr = Arc::clone(plugin_mgr);
+            let p = proxy.clone();
+            tokio::spawn(async move {
+                if mgr.finish_lastfm_auth().await {
+                    let _ = p.send_event(UserEvent::Control(PlayerControlCommand::SyncConfig));
+                }
+            });
+        }
+        FrontendMessage::CopyApiToken { client_id } => {
+            let secret = crate::plugins::api_server::ensure_secret(config_store);
+            let cid = client_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "pear-ui-client".to_string());
+            config_store.update(|cfg| {
+                let mut api_cfg: crate::plugins::api_server::ApiServerConfig =
+                    cfg.plugin_config("api-server");
+                if !api_cfg.authorized_clients.contains(&cid)
+                    && api_cfg.authorized_clients.len()
+                        < crate::plugins::api_server::MAX_AUTHORIZED_CLIENTS
+                {
+                    api_cfg.authorized_clients.push(cid.clone());
+                    cfg.set_plugin_config("api-server", &api_cfg);
+                }
+            });
+            let token = crate::plugins::api_server::issue_token(&secret, &cid);
+            let msg_js = match copy_to_clipboard(&token) {
+                Ok(()) => serde_json::json!("Bearer token copied to clipboard"),
+                Err(e) => serde_json::json!(format!("Clipboard error: {e}")),
+            };
+            sync_frontend_config(webview, config_store, diet);
+            let js = format!(
+                "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.showToast) window.__PEAR_CONTROL__.showToast({msg_js}, 2600);"
+            );
+            eval_script_resuming(webview, &js, diet);
+        }
+        FrontendMessage::RevokeApiClient { client_id } => {
+            config_store.update(|cfg| {
+                let mut api_cfg: crate::plugins::api_server::ApiServerConfig =
+                    cfg.plugin_config("api-server");
+                api_cfg.authorized_clients.retain(|c| c != &client_id);
+                cfg.set_plugin_config("api-server", &api_cfg);
+            });
+            sync_frontend_config(webview, config_store, diet);
+        }
+        FrontendMessage::ClearApiClients => {
+            config_store.update(|cfg| {
+                let mut api_cfg: crate::plugins::api_server::ApiServerConfig =
+                    cfg.plugin_config("api-server");
+                api_cfg.authorized_clients.clear();
+                cfg.set_plugin_config("api-server", &api_cfg);
+            });
+            sync_frontend_config(webview, config_store, diet);
+        }
+        FrontendMessage::CopyText { text } => {
+            let safe: String = text.chars().take(65_536).collect();
+            let _ = copy_to_clipboard(&safe);
+        }
+        FrontendMessage::SetMiniPlayer { enabled } => {
+            apply_mini_player_mode(
+                enabled,
+                window,
+                webview,
+                config_store,
+                menu_bar,
+                diet,
+                mini_player_restore,
+            );
+        }
+        FrontendMessage::RequestHistory { query, limit } => {
+            let mgr = Arc::clone(plugin_mgr);
+            tokio::spawn(async move {
+                mgr.query_history(query, limit).await;
+            });
+        }
+        FrontendMessage::ExportHistory { format } => {
+            let mgr = Arc::clone(plugin_mgr);
+            let p = proxy.clone();
+            tokio::spawn(async move {
+                let (ext, content) = mgr.export_history_content(&format).await;
+                let default_name = format!("pear-history.{ext}");
+                let saved = tokio::task::spawn_blocking(move || {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_file_name(&default_name)
+                        .add_filter(ext.to_ascii_uppercase(), &[ext])
+                        .save_file()
+                    {
+                        std::fs::write(&path, content)
+                            .map(|_| Some(path.display().to_string()))
+                            .map_err(|e| format!("Failed to save export: {e}"))
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Export task failed: {e}")));
+                match saved {
+                    Ok(Some(path_str)) => {
+                        let _ = mgr.notify_tx.try_send(BackendNotification::Toast {
+                            message: format!("Exported history: {path_str}"),
+                            duration_ms: 3000,
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let _ = mgr.notify_tx.try_send(BackendNotification::Toast {
+                            message: e,
+                            duration_ms: 3500,
+                        });
+                    }
+                }
+                let _ = p;
+            });
+        }
+        FrontendMessage::ClearHistory => {
+            let mgr = Arc::clone(plugin_mgr);
+            tokio::spawn(async move {
+                mgr.clear_history().await;
+            });
+        }
+        FrontendMessage::CheckForUpdates => {
+            let mgr = Arc::clone(plugin_mgr);
+            tokio::spawn(async move {
+                mgr.check_for_updates(true).await;
+            });
+        }
+        FrontendMessage::InstallUpdate { download_url } => {
+            let mgr = Arc::clone(plugin_mgr);
+            tokio::spawn(async move {
+                mgr.install_update(download_url).await;
+            });
+        }
         FrontendMessage::SmokeTestReport { passed, details } => {
             let report = serde_json::json!({
                 "passed": passed,
@@ -1580,7 +1882,8 @@ fn on_plugin_config_changed(
         });
     } else if plugin_id == "shortcuts" {
         let sc: ShortcutsConfig = cfg.plugin_config("shortcuts");
-        shortcuts_bridge.apply_config(&sc);
+        let errs = shortcuts_bridge.apply_config(&sc);
+        push_runtime_status(webview, diet, serde_json::json!({ "shortcutErrors": errs }));
     } else if plugin_id == "taskbar-mediacontrol" {
         if cfg.is_plugin_enabled("taskbar-mediacontrol") {
             if media_controls.is_none() {
@@ -1675,18 +1978,30 @@ fn handle_menu_action(
             );
         }
         MenuAction::ToggleOption(key) => {
-            let current = config_store.get();
-            let cur_val = match key {
-                "alwaysOnTop" => current.options.always_on_top,
-                "tray" => current.options.tray,
-                "startAtLogin" => current.options.start_at_login,
-                "resumeOnStart" => current.options.resume_on_start,
-                "removeUpgradeButton" => current.options.remove_upgrade_button,
-                "hideMenu" => current.options.hide_menu,
-                _ => false,
-            };
-            config_store.set_option_value(key, &serde_json::Value::Bool(!cur_val));
-            apply_runtime_options(key, window, webview, config_store, menu_bar, tray, diet);
+            if key == "startMinimized" {
+                let current = config_store.get();
+                let next_visible = !current.options.app_visible;
+                config_store.set_option_value("appVisible", &serde_json::Value::Bool(next_visible));
+                if !next_visible && !current.options.tray {
+                    config_store.set_option_value("tray", &serde_json::Value::Bool(true));
+                    apply_runtime_options("tray", window, webview, config_store, menu_bar, tray, diet);
+                } else {
+                    apply_runtime_options("appVisible", window, webview, config_store, menu_bar, tray, diet);
+                }
+            } else {
+                let current = config_store.get();
+                let cur_val = match key {
+                    "alwaysOnTop" => current.options.always_on_top,
+                    "tray" => current.options.tray,
+                    "startAtLogin" => current.options.start_at_login,
+                    "resumeOnStart" => current.options.resume_on_start,
+                    "removeUpgradeButton" => current.options.remove_upgrade_button,
+                    "hideMenu" => current.options.hide_menu,
+                    _ => false,
+                };
+                config_store.set_option_value(key, &serde_json::Value::Bool(!cur_val));
+                apply_runtime_options(key, window, webview, config_store, menu_bar, tray, diet);
+            }
         }
         MenuAction::AddTheme => pick_and_add_theme(webview, config_store, diet),
         MenuAction::Reload => {
@@ -1758,6 +2073,129 @@ fn pick_and_add_theme(
         });
         sync_frontend_config(webview, config_store, diet);
     }
+}
+
+fn push_runtime_status(
+    webview: &wry::WebView,
+    diet: &mut TrayDietState,
+    patch: serde_json::Value,
+) {
+    let js_val = serde_json::to_string(&patch).unwrap_or_else(|_| "{}".into());
+    let js = format!(
+        "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.onRuntimeStatus) window.__PEAR_CONTROL__.onRuntimeStatus({js_val});"
+    );
+    eval_script_resuming(webview, &js, diet);
+}
+
+#[derive(Debug, Clone)]
+struct MiniPlayerRestore {
+    inner_size: LogicalSize<u32>,
+    outer_pos: Option<PhysicalPosition<i32>>,
+    always_on_top: bool,
+    hide_menu: bool,
+    maximized: bool,
+}
+
+fn apply_mini_player_mode(
+    enabled: bool,
+    window: &tao::window::Window,
+    webview: &wry::WebView,
+    config_store: &ConfigStore,
+    menu_bar: &AppMenuBar,
+    diet: &mut TrayDietState,
+    restore_slot: &mut Option<MiniPlayerRestore>,
+) {
+    let cfg = config_store.get();
+    if enabled {
+        if restore_slot.is_none() {
+            let scale = window.scale_factor();
+            let size = window.inner_size().to_logical::<u32>(scale);
+            *restore_slot = Some(MiniPlayerRestore {
+                inner_size: LogicalSize::new(size.width.max(480), size.height.max(360)),
+                outer_pos: window.outer_position().ok(),
+                always_on_top: cfg.options.always_on_top,
+                hide_menu: cfg.options.hide_menu,
+                maximized: window.is_maximized(),
+            });
+        }
+        if window.is_maximized() {
+            window.set_maximized(false);
+        }
+        if window.fullscreen().is_some() {
+            window.set_fullscreen(None);
+        }
+        let mini_cfg: serde_json::Value = cfg.plugin_config("mini-player");
+        let aot = mini_cfg
+            .get("alwaysOnTop")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        menu_bar.set_visible(window, false);
+        window.set_always_on_top(aot);
+        window.set_inner_size(LogicalSize::new(380u32, 136u32));
+    } else if let Some(prev) = restore_slot.take() {
+        menu_bar.set_visible(window, !prev.hide_menu);
+        window.set_always_on_top(prev.always_on_top);
+        window.set_inner_size(prev.inner_size);
+        if let Some(pos) = prev.outer_pos
+            && pos.x > -30000
+            && pos.y > -30000
+        {
+            window.set_outer_position(pos);
+        }
+        if prev.maximized {
+            window.set_maximized(true);
+        }
+    }
+    let js = format!(
+        "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.onMiniPlayerChanged) window.__PEAR_CONTROL__.onMiniPlayerChanged({enabled});"
+    );
+    eval_script_resuming(webview, &js, diet);
+}
+
+#[cfg(windows)]
+fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+    };
+
+    const CF_UNICODETEXT_FMT: u32 = 13;
+
+    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    let byte_len = wide.len().saturating_mul(std::mem::size_of::<u16>());
+
+    unsafe {
+        let hmem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, byte_len)
+            .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
+        let ptr = GlobalLock(hmem) as *mut u16;
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(hmem));
+            return Err("GlobalLock returned null".to_string());
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        let _ = GlobalUnlock(hmem);
+
+        if let Err(e) = OpenClipboard(None) {
+            let _ = GlobalFree(Some(hmem));
+            return Err(format!("OpenClipboard failed: {e}"));
+        }
+        let _ = EmptyClipboard();
+        let set_res = SetClipboardData(CF_UNICODETEXT_FMT, Some(HANDLE(hmem.0)));
+        let _ = CloseClipboard();
+        if let Err(e) = set_res {
+            let _ = GlobalFree(Some(hmem));
+            return Err(format!("SetClipboardData failed: {e}"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn copy_to_clipboard(_text: &str) -> Result<(), String> {
+    Err("Clipboard unsupported on this platform".to_string())
 }
 
 fn sync_frontend_config(

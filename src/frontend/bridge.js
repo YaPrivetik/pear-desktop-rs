@@ -24,6 +24,15 @@
     videoHooked: new WeakSet(),
     adBlockerHookActive: false,
     apiServerAddr: null,
+    runtimeStatus: {
+      apiServer: { boundAddr: null, error: null },
+      shortcutErrors: [],
+      lastScrobble: null,
+      activeDownloads: {},
+      miniPlayerActive: false,
+      history: { entries: [], total: 0 },
+      update: { checking: false, available: null, error: null },
+    },
   };
 
   function getActiveVideoId() {
@@ -91,10 +100,46 @@
       el.className = "pear-toast";
       document.body.appendChild(el);
     }
+    while (el.firstChild) el.removeChild(el.firstChild);
+    el.classList.remove("pear-toast--action");
     el.textContent = text;
     el.classList.add("visible");
     clearTimeout(el._hideTimer);
     el._hideTimer = setTimeout(() => el.classList.remove("visible"), durationMs || 2600);
+  }
+
+  function showActionToast(text, actionLabel, onAction, durationMs) {
+    if (!document.body) return;
+    let el = document.getElementById("pear-toast-banner");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "pear-toast-banner";
+      el.className = "pear-toast";
+      document.body.appendChild(el);
+    }
+    while (el.firstChild) el.removeChild(el.firstChild);
+    el.classList.add("pear-toast--action");
+
+    const span = document.createElement("span");
+    span.textContent = text;
+    el.appendChild(span);
+
+    if (actionLabel && typeof onAction === "function") {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "pear-toast-btn";
+      btn.textContent = actionLabel;
+      btn.addEventListener("click", () => {
+        clearTimeout(el._hideTimer);
+        el.classList.remove("visible");
+        onAction();
+      });
+      el.appendChild(btn);
+    }
+
+    el.classList.add("visible");
+    clearTimeout(el._hideTimer);
+    el._hideTimer = setTimeout(() => el.classList.remove("visible"), durationMs || 4500);
   }
 
   // --- Ad / Tracker URL filter ---
@@ -599,6 +644,14 @@
         }
       } catch (_) {}
     },
+    playPlaylist(playlistId) {
+      const pid = String(playlistId || "").trim();
+      if (!/^[A-Za-z0-9_-]{2,128}$/.test(pid)) return;
+      try {
+        sessionStorage.setItem("pear_autoplay_playlist", pid);
+      } catch (_) {}
+      location.href = "https://music.youtube.com/playlist?list=" + encodeURIComponent(pid);
+    },
     openSettings() {
       if (window.__PEAR_SETTINGS__ && typeof window.__PEAR_SETTINGS__.open === "function") {
         window.__PEAR_SETTINGS__.open();
@@ -626,8 +679,78 @@
         window.__PEAR_PLUGINS__.onLyricsResult(result);
       }
     },
-    onDownloadFinished(ok, message) {
+    onDownloadFinished(ok, message, videoId) {
+      if (videoId && state.runtimeStatus.activeDownloads[videoId]) {
+        delete state.runtimeStatus.activeDownloads[videoId];
+      }
+      if (window.__PEAR_PLUGINS__ && typeof window.__PEAR_PLUGINS__.onDownloadProgress === "function") {
+        window.__PEAR_PLUGINS__.onDownloadProgress(videoId || "", "", ok ? 100 : -1, ok ? "done" : "error");
+      }
       showToast(ok ? message : "Download error: " + message, 3500);
+    },
+    onDownloadProgress(videoId, title, percent, status) {
+      if (videoId) {
+        state.runtimeStatus.activeDownloads[videoId] = { title, percent, status };
+      }
+      if (window.__PEAR_PLUGINS__ && typeof window.__PEAR_PLUGINS__.onDownloadProgress === "function") {
+        window.__PEAR_PLUGINS__.onDownloadProgress(videoId, title, percent, status);
+      }
+    },
+    onRuntimeStatus(patch) {
+      if (!patch || typeof patch !== "object") return;
+      state.runtimeStatus = Object.assign({}, state.runtimeStatus, patch);
+      if (patch.apiServer && patch.apiServer.boundAddr) {
+        state.apiServerAddr = patch.apiServer.boundAddr;
+      }
+      if (window.__PEAR_SETTINGS__ && typeof window.__PEAR_SETTINGS__.refreshStatus === "function") {
+        window.__PEAR_SETTINGS__.refreshStatus(state.runtimeStatus);
+      }
+      if (window.__PEAR_PLUGINS__ && typeof window.__PEAR_PLUGINS__.onRuntimeStatus === "function") {
+        window.__PEAR_PLUGINS__.onRuntimeStatus(state.runtimeStatus);
+      }
+    },
+    onMiniPlayerChanged(enabled) {
+      state.runtimeStatus.miniPlayerActive = Boolean(enabled);
+      if (document.documentElement) {
+        document.documentElement.classList.toggle("pear-mini-player", Boolean(enabled));
+      }
+      if (window.__PEAR_PLUGINS__ && typeof window.__PEAR_PLUGINS__.onMiniPlayerChanged === "function") {
+        window.__PEAR_PLUGINS__.onMiniPlayerChanged(Boolean(enabled));
+      }
+    },
+    onHistoryData(payload) {
+      if (payload && typeof payload === "object") {
+        state.runtimeStatus.history = payload;
+      }
+      if (window.__PEAR_SETTINGS__ && typeof window.__PEAR_SETTINGS__.refreshHistory === "function") {
+        window.__PEAR_SETTINGS__.refreshHistory(state.runtimeStatus.history);
+      }
+    },
+    onUpdateStatus(payload) {
+      if (!payload || typeof payload !== "object") return;
+      state.runtimeStatus.update = payload;
+      if (window.__PEAR_SETTINGS__ && typeof window.__PEAR_SETTINGS__.refreshStatus === "function") {
+        window.__PEAR_SETTINGS__.refreshStatus(state.runtimeStatus);
+      }
+      if (payload.available && payload.available.downloadUrl) {
+        const ver = payload.available.version || payload.available.tag || "new";
+        showActionToast(
+          `Update available: v${ver}`,
+          "Update & Restart",
+          () => postIpc({ type: "installUpdate", download_url: payload.available.downloadUrl }),
+          9000
+        );
+      }
+    },
+    copyText(text) {
+      const str = String(text || "");
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        navigator.clipboard.writeText(str).catch(() => {
+          postIpc({ type: "copyText", text: str });
+        });
+      } else {
+        postIpc({ type: "copyText", text: str });
+      }
     },
     runSmokeCheck() {
       const navControls = document.getElementById("pear-nav-controls");
@@ -658,7 +781,7 @@
           const overlay = document.getElementById("pear-settings-overlay");
           const cards = overlay ? overlay.querySelectorAll(".pear-card").length : 0;
           result.settingsCardCount = cards;
-          result.settingsRenderedOk = Boolean(overlay && !overlay.classList.contains("hidden") && cards >= 35);
+          result.settingsRenderedOk = Boolean(overlay && !overlay.classList.contains("hidden") && cards >= 50);
           window.__PEAR_SETTINGS__.close();
         }
       } catch (e) {
@@ -670,7 +793,7 @@
         result.navControlsRendered &&
         result.adBlockerHookActive &&
         result.adBlockVerified &&
-        result.pluginsLoaded >= 38 &&
+        result.pluginsLoaded >= 50 &&
         result.settingsRenderedOk
       );
       postIpc({ type: "smokeTestReport", passed, details: result });
@@ -680,6 +803,7 @@
       return state;
     },
     showToast,
+    showActionToast,
     postIpc,
   };
 

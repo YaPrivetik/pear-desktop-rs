@@ -14,6 +14,8 @@ pub struct SponsorBlockConfig {
     #[serde(rename = "apiURL")]
     pub api_url: String,
     pub categories: Vec<String>,
+    pub auto_skip: bool,
+    pub show_skip_toast: bool,
 }
 
 impl Default for SponsorBlockConfig {
@@ -29,6 +31,8 @@ impl Default for SponsorBlockConfig {
                 "selfpromo".into(),
                 "music_offtopic".into(),
             ],
+            auto_skip: true,
+            show_skip_toast: true,
         }
     }
 }
@@ -111,7 +115,15 @@ impl SponsorBlockClient {
             return Ok(Vec::new());
         }
 
-        let cache_key = format!("{}:{}", cfg.api_url, vid);
+        let mut sorted_cats = cfg.categories.clone();
+        sorted_cats.sort();
+        sorted_cats.dedup();
+        let cache_key = format!(
+            "{}|{}|{}",
+            vid,
+            cfg.api_url.trim().trim_end_matches('/'),
+            sorted_cats.join(",")
+        );
         if let Some(cached) = self.cache.read().await.get(&cache_key) {
             return Ok(cached.clone());
         }
@@ -203,5 +215,23 @@ mod tests {
         assert_eq!(merged[0].end, 25.0);
         assert_eq!(merged[1].start, 90.0);
         assert_eq!(merged[1].end, 105.0);
+    }
+
+    #[tokio::test]
+    async fn cache_key_varies_by_categories() {
+        let client = SponsorBlockClient::new(reqwest::Client::new());
+        client
+            .insert_cache(
+                "vid1|https://sponsor.ajay.app|sponsor".into(),
+                vec![MergedSegment {
+                    start: 0.0,
+                    end: 5.0,
+                    category: "sponsor".into(),
+                }],
+            )
+            .await;
+        let guard = client.cache.read().await;
+        assert!(guard.contains_key("vid1|https://sponsor.ajay.app|sponsor"));
+        assert!(!guard.contains_key("vid1|https://sponsor.ajay.app|intro,sponsor"));
     }
 }

@@ -9,6 +9,7 @@ const PLUGINS_CSS: &str = include_str!("plugins.css");
 const SETTINGS_UI_CSS: &str = include_str!("settings_ui.css");
 const BRIDGE_JS: &str = include_str!("bridge.js");
 const PLUGINS_JS: &str = include_str!("plugins.js");
+const PLUGINS_EXTRA_JS: &str = include_str!("plugins_extra.js");
 const SETTINGS_UI_JS: &str = include_str!("settings_ui.js");
 
 #[derive(Serialize)]
@@ -93,6 +94,7 @@ pub fn build_initialization_script_with_options(
   const __PEAR_CORE_CSS__ = {core_css_json};\n\
   {BRIDGE_JS}\n\
   {PLUGINS_JS}\n\
+  {PLUGINS_EXTRA_JS}\n\
   {SETTINGS_UI_JS}\n\
 }})();"
     )
@@ -113,12 +115,15 @@ mod tests {
         assert!(
             !BRIDGE_JS.contains(".innerHTML")
                 && !PLUGINS_JS.contains(".innerHTML")
+                && !PLUGINS_EXTRA_JS.contains(".innerHTML")
                 && !SETTINGS_UI_JS.contains(".innerHTML")
                 && !BRIDGE_JS.contains("outerHTML")
                 && !PLUGINS_JS.contains("outerHTML")
+                && !PLUGINS_EXTRA_JS.contains("outerHTML")
                 && !SETTINGS_UI_JS.contains("outerHTML")
                 && !BRIDGE_JS.contains("insertAdjacentHTML")
                 && !PLUGINS_JS.contains("insertAdjacentHTML")
+                && !PLUGINS_EXTRA_JS.contains("insertAdjacentHTML")
                 && !SETTINGS_UI_JS.contains("insertAdjacentHTML"),
             "Frontend JS must never use innerHTML/outerHTML/insertAdjacentHTML due to YouTube Music Trusted Types CSP"
         );

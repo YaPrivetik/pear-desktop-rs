@@ -225,6 +225,11 @@ impl AppConfig {
     pub fn sanitized_for_frontend(&self) -> Self {
         let mut copy = self.clone();
         if let Some(api_obj) = copy.plugins.get_mut("api-server").and_then(|v| v.as_object_mut()) {
+            let has_secret = api_obj
+                .get("secret")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            api_obj.insert("hasSecret".to_string(), serde_json::Value::Bool(has_secret));
             api_obj.remove("secret");
         }
         if let Some(scrob_obj) = copy.plugins.get_mut("scrobbler").and_then(|v| v.as_object_mut())
@@ -501,6 +506,8 @@ impl ConfigStore {
     pub fn set_option_value(&self, key: &str, value: &serde_json::Value) -> bool {
         const ALLOWED_UI_OPTION_KEYS: &[&str] = &[
             "alwaysOnTop",
+            "appVisible",
+            "autoUpdates",
             "tray",
             "trayClickPlayPause",
             "startAtLogin",

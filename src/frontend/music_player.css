@@ -16,7 +16,10 @@
 
 html.pear-hide-upgrade ytmusic-pivot-bar-item-renderer[tab-id="SPunlimited"],
 html.pear-hide-upgrade tp-yt-paper-item[page-type="SPunlimited"],
+html.pear-hide-upgrade ytmusic-guide-entry-renderer:has(a[href*="/music_premium"]),
 html.pear-hide-upgrade a[href*="/music_premium"],
+html.pear-hide-upgrade yt-mealbar-promo-renderer,
+html.pear-hide-upgrade ytmusic-statement-banner-renderer,
 html.pear-hide-upgrade ytmusic-mealbar-promo-renderer {
   display: none !important;
 }

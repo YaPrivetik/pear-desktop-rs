@@ -75,6 +75,33 @@ async fn api_server_rest_and_websocket_end_to_end() {
     let song_json: serde_json::Value = song_resp.json().await.unwrap();
     assert_eq!(song_json["title"], "Resonance");
     assert_eq!(song_json["artist"], "HOME");
+    assert!(song_json["elapsedMilliseconds"].is_u64());
+
+    // Play playlist endpoint (valid + invalid)
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/play-playlist"))
+            .json(&serde_json::json!({ "playlistId": "PL_test123" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        cmd_rx.recv().await.unwrap(),
+        PlayerControlCommand::PlayPlaylist("PL_test123".into())
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/play-playlist"))
+            .json(&serde_json::json!({ "playlistId": "../bad" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
 
     // Control commands
     assert_eq!(

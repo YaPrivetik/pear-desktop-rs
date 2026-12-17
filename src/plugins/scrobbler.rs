@@ -244,33 +244,144 @@ impl ScrobblerClient {
         }
     }
 
-    pub async fn send_scrobble(&self, song: &SongInfo, cfg: &ScrobblerConfig) {
+    pub async fn send_scrobble(&self, song: &SongInfo, cfg: &ScrobblerConfig) -> Option<(bool, String)> {
         if !should_scrobble_media(song, cfg) {
-            return;
+            return None;
         }
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
 
+        let mut results: Vec<(bool, String)> = Vec::new();
         if cfg.scrobblers.lastfm.enabled
             && let Some(sk) = &cfg.scrobblers.lastfm.session_key
+            && !sk.trim().is_empty()
         {
-            self.lastfm_call("track.scrobble", song, &cfg.scrobblers.lastfm, sk, Some(ts))
+            let res = self
+                .lastfm_call("track.scrobble", song, &cfg.scrobblers.lastfm, sk, Some(ts))
                 .await;
+            results.push(res);
         }
         if cfg.scrobblers.listenbrainz.enabled
             && let Some(token) = &cfg.scrobblers.listenbrainz.token
+            && !token.trim().is_empty()
         {
-            self.listenbrainz_submit(
-                "single",
-                song,
-                &cfg.scrobblers.listenbrainz.api_root,
-                token,
-                Some(ts),
-            )
-            .await;
+            let res = self
+                .listenbrainz_submit(
+                    "single",
+                    song,
+                    &cfg.scrobblers.listenbrainz.api_root,
+                    token,
+                    Some(ts),
+                )
+                .await;
+            results.push(res);
         }
+        if results.is_empty() {
+            return None;
+        }
+        let all_ok = results.iter().all(|(ok, _)| *ok);
+        let summary = results
+            .into_iter()
+            .map(|(_, msg)| msg)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        Some((all_ok, summary))
+    }
+
+    pub fn lastfm_auth_url(api_key: &str, token: &str) -> String {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("api_key", api_key.trim())
+            .append_pair("token", token.trim())
+            .finish();
+        format!("https://www.last.fm/api/auth/?{query}")
+    }
+
+    pub async fn fetch_lastfm_auth_token(&self, lfm: &LastFmConfig) -> Result<String, String> {
+        if lfm.api_key.trim().is_empty() || lfm.secret.trim().is_empty() {
+            return Err("Last.fm API Key and API Secret are required".to_string());
+        }
+        let mut params = BTreeMap::new();
+        params.insert("api_key".into(), lfm.api_key.trim().to_string());
+        params.insert("method".into(), "auth.getToken".to_string());
+        let sig = lastfm_api_sig(&params, lfm.secret.trim());
+        params.insert("api_sig".into(), sig);
+        params.insert("format".into(), "json".into());
+
+        let val = self.lastfm_signed_request(&lfm.api_root, &params).await?;
+        val.get("token")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Last.fm response missing token".to_string())
+    }
+
+    pub async fn exchange_lastfm_session(
+        &self,
+        lfm: &LastFmConfig,
+        token: &str,
+    ) -> Result<String, String> {
+        if lfm.api_key.trim().is_empty() || lfm.secret.trim().is_empty() {
+            return Err("Last.fm API Key and API Secret are required".to_string());
+        }
+        if token.trim().is_empty() {
+            return Err("Missing Last.fm auth token".to_string());
+        }
+        let mut params = BTreeMap::new();
+        params.insert("api_key".into(), lfm.api_key.trim().to_string());
+        params.insert("method".into(), "auth.getSession".to_string());
+        params.insert("token".into(), token.trim().to_string());
+        let sig = lastfm_api_sig(&params, lfm.secret.trim());
+        params.insert("api_sig".into(), sig);
+        params.insert("format".into(), "json".into());
+
+        let val = self.lastfm_signed_request(&lfm.api_root, &params).await?;
+        val.get("session")
+            .and_then(|s| s.get("key"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Last.fm authorization not completed yet".to_string())
+    }
+
+    async fn lastfm_signed_request(
+        &self,
+        api_root: &str,
+        params: &BTreeMap<String, String>,
+    ) -> Result<serde_json::Value, String> {
+        let mut resp = self
+            .http
+            .post(api_root)
+            .form(params)
+            .send()
+            .await
+            .map_err(|e| format!("Last.fm request failed: {e}"))?;
+        let status = resp.status();
+        let mut body = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("Last.fm read failed: {e}"))?
+        {
+            if body.len().saturating_add(chunk.len()) > 64 * 1024 {
+                return Err("Last.fm response exceeded 64 KiB".to_string());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body) {
+            if let Some(err_code) = val.get("error") {
+                let msg = val
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown error");
+                return Err(format!("Last.fm error {err_code}: {msg}"));
+            }
+            if status.is_success() {
+                return Ok(val);
+            }
+        }
+        Err(format!("Last.fm HTTP {status}"))
     }
 
     async fn lastfm_call(
@@ -280,10 +391,10 @@ impl ScrobblerClient {
         lfm: &LastFmConfig,
         session_key: &str,
         timestamp: Option<u64>,
-    ) {
+    ) -> (bool, String) {
         if lfm.api_key.trim().is_empty() || lfm.secret.trim().is_empty() || session_key.trim().is_empty() {
             debug!("Skipping Last.fm {}: missing api_key, secret, or session_key", method);
-            return;
+            return (false, "Last.fm: missing credentials".to_string());
         }
         let mut params = BTreeMap::new();
         params.insert("api_key".into(), lfm.api_key.clone());
@@ -327,10 +438,10 @@ impl ScrobblerClient {
                             "Last.fm {} API error {} ({}) for {}",
                             method, err_code, msg, song.title
                         );
-                        return;
+                        return (false, format!("Last.fm error {err_code}: {msg}"));
                     }
                     debug!("Last.fm {} succeeded for {}", method, song.title);
-                    return;
+                    return (true, format!("Last.fm: {}", song.title));
                 }
                 Ok(resp) if resp.status().is_server_error() && attempt == 0 => {
                     warn!(
@@ -342,7 +453,7 @@ impl ScrobblerClient {
                 }
                 Ok(resp) => {
                     warn!("Last.fm {} returned {}", method, resp.status());
-                    return;
+                    return (false, format!("Last.fm HTTP {}", resp.status()));
                 }
                 Err(e) if attempt == 0 => {
                     warn!("Last.fm {} failed ({}), retrying once", method, e);
@@ -350,10 +461,11 @@ impl ScrobblerClient {
                 }
                 Err(e) => {
                     warn!("Last.fm {} failed: {}", method, e);
-                    return;
+                    return (false, format!("Last.fm network error: {e}"));
                 }
             }
         }
+        (false, "Last.fm request failed".to_string())
     }
 
     async fn listenbrainz_submit(
@@ -363,7 +475,7 @@ impl ScrobblerClient {
         api_root: &str,
         token: &str,
         timestamp: Option<u64>,
-    ) {
+    ) -> (bool, String) {
         let body = build_listenbrainz_payload(listen_type, song, timestamp);
         match self
             .http
@@ -375,9 +487,16 @@ impl ScrobblerClient {
         {
             Ok(resp) if resp.status().is_success() => {
                 debug!("ListenBrainz {} succeeded for {}", listen_type, song.title);
+                (true, format!("ListenBrainz: {}", song.title))
             }
-            Ok(resp) => warn!("ListenBrainz {} returned {}", listen_type, resp.status()),
-            Err(e) => warn!("ListenBrainz {} failed: {}", listen_type, e),
+            Ok(resp) => {
+                warn!("ListenBrainz {} returned {}", listen_type, resp.status());
+                (false, format!("ListenBrainz HTTP {}", resp.status()))
+            }
+            Err(e) => {
+                warn!("ListenBrainz {} failed: {}", listen_type, e);
+                (false, format!("ListenBrainz network error: {e}"))
+            }
         }
     }
 }

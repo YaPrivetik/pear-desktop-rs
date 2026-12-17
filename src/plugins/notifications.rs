@@ -1,21 +1,13 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc};
 use tracing::{debug, warn};
 
+use crate::ipc::PlayerControlCommand;
 use crate::song_info::SongInfo;
-
-#[cfg(windows)]
-const TOAST_PS_SCRIPT: &str = r#"[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null
-$xml = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime]::new()
-$xml.LoadXml('<toast><visual><binding template="ToastGeneric"><text></text><text></text></binding></visual></toast>')
-$nodes = $xml.GetElementsByTagName('text')
-$nodes.Item(0).AppendChild($xml.CreateTextNode([string]$env:PEAR_TOAST_TITLE)) > $null
-$nodes.Item(1).AppendChild($xml.CreateTextNode([string]$env:PEAR_TOAST_ARTIST)) > $null
-$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
-[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('PearDesktopRs').Show($toast)"#;
 
 #[cfg(windows)]
 static AUMID_INIT: std::sync::Once = std::sync::Once::new();
@@ -81,6 +73,7 @@ fn ensure_windows_aumid_registered() {
 pub struct NotificationsConfig {
     pub enabled: bool,
     pub unpause_notification: bool,
+    pub hide_when_focused: bool,
     pub urgency: String,
     pub hide_button_text: bool,
 }
@@ -90,6 +83,7 @@ impl Default for NotificationsConfig {
         Self {
             enabled: false,
             unpause_notification: false,
+            hide_when_focused: true,
             urgency: "normal".to_string(),
             hide_button_text: false,
         }
@@ -115,6 +109,138 @@ pub fn sanitize_toast_fields(song: &SongInfo) -> (String, String) {
     (title, artist)
 }
 
+pub fn escape_xml(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub fn build_toast_xml(
+    title: &str,
+    artist: &str,
+    cover_path: Option<&Path>,
+    urgency: &str,
+    hide_button_text: bool,
+) -> String {
+    let title_xml = escape_xml(title);
+    let artist_xml = escape_xml(artist);
+    let image_xml = match cover_path.and_then(|p| url::Url::from_file_path(p).ok()) {
+        Some(file_url) => format!(
+            r#"<image placement="appLogoOverride" src="{}"/>"#,
+            escape_xml(file_url.as_str())
+        ),
+        None => String::new(),
+    };
+    let audio_xml = if urgency.eq_ignore_ascii_case("low") {
+        r#"<audio silent="true"/>"#
+    } else {
+        ""
+    };
+    let next_label = if hide_button_text { ">>" } else { "Next" };
+
+    format!(
+        r#"<toast><visual><binding template="ToastGeneric">{image_xml}<text>{title_xml}</text><text>{artist_xml}</text></binding></visual><actions><action content="{next_label}" arguments="action=next" activationType="foreground"/></actions>{audio_xml}</toast>"#
+    )
+}
+
+async fn download_cover_to_temp(
+    http: &reqwest::Client,
+    image_url: Option<&str>,
+) -> Option<PathBuf> {
+    let raw = image_url?.trim();
+    if !raw.starts_with("https://") {
+        return None;
+    }
+    let resp = tokio::time::timeout(
+        Duration::from_secs(2),
+        http.get(raw).send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    if let Some(len) = resp.content_length()
+        && len > 512 * 1024
+    {
+        return None;
+    }
+    let mut resp = resp;
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if buf.len().saturating_add(chunk.len()) > 512 * 1024 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    if buf.is_empty() {
+        return None;
+    }
+    let dir = std::env::temp_dir().join("pear-desktop-rs");
+    let path = dir.join("toast-cover.jpg");
+    let write_res = tokio::task::spawn_blocking(move || -> std::io::Result<PathBuf> {
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(&path, &buf)?;
+        Ok(path)
+    })
+    .await
+    .ok()?;
+    write_res.ok()
+}
+
+#[cfg(windows)]
+fn show_native_windows_toast(
+    xml_str: &str,
+    cmd_tx: mpsc::Sender<PlayerControlCommand>,
+) -> Result<(), String> {
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::Foundation::TypedEventHandler;
+    use windows::UI::Notifications::{
+        ToastActivatedEventArgs, ToastNotification, ToastNotificationManager,
+    };
+    use windows::core::{HSTRING, IInspectable, Interface, Ref};
+
+    ensure_windows_aumid_registered();
+
+    let doc = XmlDocument::new().map_err(|e| format!("XmlDocument::new failed: {e}"))?;
+    doc.LoadXml(&HSTRING::from(xml_str))
+        .map_err(|e| format!("XmlDocument::LoadXml failed: {e}"))?;
+
+    let toast = ToastNotification::CreateToastNotification(&doc)
+        .map_err(|e| format!("CreateToastNotification failed: {e}"))?;
+
+    let handler = TypedEventHandler::<ToastNotification, IInspectable>::new(
+        move |_sender, args: Ref<'_, IInspectable>| {
+            if let Some(insp) = args.as_ref()
+                && let Ok(act) = insp.cast::<ToastActivatedEventArgs>()
+                && let Ok(arg_str) = act.Arguments()
+                && arg_str == "action=next"
+            {
+                let _ = cmd_tx.try_send(PlayerControlCommand::Next);
+            }
+            Ok(())
+        },
+    );
+    let _ = toast.Activated(&handler);
+
+    let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("PearDesktopRs"))
+        .map_err(|e| format!("CreateToastNotifierWithId failed: {e}"))?;
+    notifier
+        .Show(&toast)
+        .map_err(|e| format!("ToastNotification::Show failed: {e}"))?;
+    Ok(())
+}
+
 pub struct NotificationDispatcher {
     last_video_id: Option<String>,
     last_sent_at: Option<Instant>,
@@ -136,9 +262,14 @@ impl NotificationDispatcher {
         }
     }
 
-    pub fn should_notify(&mut self, song: &SongInfo) -> bool {
+    pub fn should_notify(&mut self, song: &SongInfo, force: bool) -> bool {
         if !song.is_valid() {
             return false;
+        }
+        if force {
+            self.last_video_id = Some(song.video_id.clone());
+            self.last_sent_at = Some(Instant::now());
+            return true;
         }
         let same_track = self.last_video_id.as_deref() == Some(song.video_id.as_str());
         if same_track
@@ -152,38 +283,45 @@ impl NotificationDispatcher {
         true
     }
 
-    pub async fn notify_track(&mut self, song: &SongInfo) {
-        if !self.should_notify(song) {
+    pub async fn notify_track(
+        &mut self,
+        song: &SongInfo,
+        cfg: &NotificationsConfig,
+        http: &reqwest::Client,
+        cmd_tx: &mpsc::Sender<PlayerControlCommand>,
+        force: bool,
+    ) {
+        if !self.should_notify(song, force) {
             return;
         }
         let (title, artist) = sanitize_toast_fields(song);
-        debug!("Notification: {} — {}", artist, title);
+        debug!("Notification: {} - {}", artist, title);
 
         #[cfg(windows)]
         {
             let Ok(permit) = self.active_toast.clone().try_acquire_owned() else {
-                debug!("Skipping toast notification: previous toast process still running");
+                debug!("Skipping toast notification: previous toast dispatch in progress");
                 return;
             };
-            ensure_windows_aumid_registered();
-            let mut cmd = tokio::process::Command::new("powershell");
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-            cmd.kill_on_drop(true);
-            cmd.args(["-NoProfile", "-NonInteractive", "-Command", TOAST_PS_SCRIPT])
-                .env("PEAR_TOAST_TITLE", &title)
-                .env("PEAR_TOAST_ARTIST", &artist);
-            if let Ok(mut child) = cmd.spawn() {
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    if tokio::time::timeout(Duration::from_secs(10), child.wait())
-                        .await
-                        .is_err()
-                    {
-                        warn!("Toast PowerShell process timed out; killing");
-                        let _ = child.kill().await;
-                    }
-                });
-            }
+            let cover_path = download_cover_to_temp(http, song.image_src.as_deref()).await;
+            let xml = build_toast_xml(
+                &title,
+                &artist,
+                cover_path.as_deref(),
+                &cfg.urgency,
+                cfg.hide_button_text,
+            );
+            let tx = cmd_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                if let Err(e) = show_native_windows_toast(&xml, tx) {
+                    warn!("Native Windows toast failed: {}", e);
+                }
+            });
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (cfg, http, cmd_tx);
         }
     }
 }
@@ -205,12 +343,21 @@ mod tests {
         assert_eq!(artist, "YouTube Music");
     }
 
-    #[cfg(windows)]
     #[test]
-    fn powershell_toast_script_contains_no_format_placeholders() {
-        assert!(!TOAST_PS_SCRIPT.contains('{'));
-        assert!(!TOAST_PS_SCRIPT.contains('}'));
-        assert!(TOAST_PS_SCRIPT.contains("$env:PEAR_TOAST_TITLE"));
-        assert!(TOAST_PS_SCRIPT.contains("$env:PEAR_TOAST_ARTIST"));
+    fn build_toast_xml_escapes_special_chars_and_includes_actions() {
+        let cover = PathBuf::from(r"C:\Temp\cover & art.jpg");
+        let xml = build_toast_xml(
+            "Rock & Roll <Live>",
+            "A\"B'C",
+            Some(&cover),
+            "low",
+            false,
+        );
+        assert!(xml.contains("Rock &amp; Roll &lt;Live&gt;"));
+        assert!(xml.contains("A&quot;B&apos;C"));
+        assert!(xml.contains("placement=\"appLogoOverride\""));
+        assert!(xml.contains("arguments=\"action=next\""));
+        assert!(xml.contains("content=\"Next\""));
+        assert!(xml.contains("<audio silent=\"true\"/>"));
     }
 }

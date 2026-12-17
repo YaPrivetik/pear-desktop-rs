@@ -77,6 +77,40 @@ pub enum FrontendMessage {
         title: String,
         artist: String,
     },
+    PickDownloadFolder,
+    CancelDownload {
+        video_id: String,
+    },
+    LastFmStartAuth,
+    LastFmFinishAuth,
+    CopyApiToken {
+        #[serde(default)]
+        client_id: Option<String>,
+    },
+    RevokeApiClient {
+        client_id: String,
+    },
+    ClearApiClients,
+    CopyText {
+        text: String,
+    },
+    SetMiniPlayer {
+        enabled: bool,
+    },
+    RequestHistory {
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    ExportHistory {
+        format: String,
+    },
+    ClearHistory,
+    CheckForUpdates,
+    InstallUpdate {
+        download_url: String,
+    },
     SmokeTestReport {
         passed: bool,
         details: serde_json::Value,
@@ -110,6 +144,7 @@ pub enum PlayerControlCommand {
     RemoveFromQueue(usize),
     Search(String),
     Navigate(String),
+    PlayPlaylist(String),
     Reload,
     ForceReload,
     OpenSettings,
@@ -157,6 +192,10 @@ impl PlayerControlCommand {
                 let u = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".into());
                 format!("navigate({u})")
             }
+            Self::PlayPlaylist(id) => {
+                let pid = serde_json::to_string(id).unwrap_or_else(|_| "\"\"".into());
+                format!("playPlaylist({pid})")
+            }
             Self::OpenSettings => "openSettings()".to_string(),
             Self::RunSmokeCheck => "runSmokeCheck()".to_string(),
             Self::Reload
@@ -200,6 +239,26 @@ mod tests {
             }
             _ => panic!("unexpected variant"),
         }
+
+        let hist: FrontendMessage = serde_json::from_str(
+            r#"{"type":"requestHistory","query":"rock","limit":50}"#,
+        )
+        .unwrap();
+        match hist {
+            FrontendMessage::RequestHistory { query, limit } => {
+                assert_eq!(query.as_deref(), Some("rock"));
+                assert_eq!(limit, Some(50));
+            }
+            _ => panic!("unexpected variant"),
+        }
+
+        let mini: FrontendMessage =
+            serde_json::from_str(r#"{"type":"setMiniPlayer","enabled":true}"#).unwrap();
+        assert!(matches!(mini, FrontendMessage::SetMiniPlayer { enabled: true }));
+
+        let cancel: FrontendMessage =
+            serde_json::from_str(r#"{"type":"cancelDownload","video_id":"abc123"}"#).unwrap();
+        assert!(matches!(cancel, FrontendMessage::CancelDownload { video_id } if video_id == "abc123"));
     }
 
     #[test]

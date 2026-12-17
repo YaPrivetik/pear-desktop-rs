@@ -196,3 +196,42 @@ fn custom_css_theme_is_loaded_into_bootstrap_script() {
     let script = frontend::build_initialization_script(&store.get(), &themes);
     assert!(script.contains("--pear-test-theme: #ff00aa"));
 }
+
+#[tokio::test]
+async fn lastfm_oauth_token_and_session_exchange() {
+    use pear_desktop_rs::plugins::scrobbler::LastFmConfig;
+
+    async fn lfm_oauth_handler(Form(form): Form<HashMap<String, String>>) -> Json<serde_json::Value> {
+        match form.get("method").map(String::as_str) {
+            Some("auth.getToken") => Json(serde_json::json!({ "token": "tok_abc_123" })),
+            Some("auth.getSession") => {
+                assert_eq!(form.get("token").map(String::as_str), Some("tok_abc_123"));
+                Json(serde_json::json!({ "session": { "name": "user", "key": "sk_live_999" } }))
+            }
+            _ => Json(serde_json::json!({ "error": 6, "message": "unknown" })),
+        }
+    }
+
+    let app = Router::new().route("/2.0/", post(lfm_oauth_handler));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = ScrobblerClient::new(reqwest::Client::new());
+    let lfm = LastFmConfig {
+        enabled: true,
+        api_root: format!("http://{addr}/2.0/"),
+        api_key: "key123".into(),
+        secret: "sec456".into(),
+        ..Default::default()
+    };
+
+    let tok = client.fetch_lastfm_auth_token(&lfm).await.unwrap();
+    assert_eq!(tok, "tok_abc_123");
+    assert!(ScrobblerClient::lastfm_auth_url(&lfm.api_key, &tok).contains("token=tok_abc_123"));
+
+    let sk = client.exchange_lastfm_session(&lfm, &tok).await.unwrap();
+    assert_eq!(sk, "sk_live_999");
+}

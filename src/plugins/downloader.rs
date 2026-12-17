@@ -3,8 +3,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncReadExt;
-use tokio::sync::Semaphore;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::sync::{Semaphore, watch};
 use tracing::{info, warn};
 
 static DOWNLOAD_SEM: OnceLock<Semaphore> = OnceLock::new();
@@ -19,6 +19,7 @@ pub struct DownloaderConfig {
     pub enabled: bool,
     pub download_folder: String,
     pub format: String,
+    pub audio_quality: String,
     pub template: String,
 }
 
@@ -31,6 +32,7 @@ impl Default for DownloaderConfig {
             enabled: false,
             download_folder: default_dir.to_string_lossy().into_owned(),
             format: "mp3".to_string(),
+            audio_quality: "0".to_string(),
             template: "{artist} - {title}".to_string(),
         }
     }
@@ -101,12 +103,43 @@ pub fn render_filename(template: &str, artist: &str, title: &str) -> String {
     sanitize_filename(&raw)
 }
 
+pub fn parse_yt_dlp_progress(line: &str) -> Option<f32> {
+    let trimmed = line.trim();
+    if !trimmed.contains("[download]") {
+        return None;
+    }
+    let pct_idx = trimmed.find('%')?;
+    let prefix = trimmed[..pct_idx].trim_end();
+    let num_str = prefix.split_whitespace().last()?;
+    let val = num_str.parse::<f32>().ok()?;
+    if val.is_finite() {
+        Some(val.clamp(0.0, 100.0))
+    } else {
+        None
+    }
+}
+
 pub async fn download_with_yt_dlp(
     video_id: &str,
     title: &str,
     artist: &str,
     cfg: &DownloaderConfig,
 ) -> Result<PathBuf, String> {
+    let (_tx, rx) = watch::channel(false);
+    download_with_yt_dlp_progress(video_id, title, artist, cfg, rx, |_, _| {}).await
+}
+
+pub async fn download_with_yt_dlp_progress<F>(
+    video_id: &str,
+    title: &str,
+    artist: &str,
+    cfg: &DownloaderConfig,
+    mut cancel_rx: watch::Receiver<bool>,
+    mut on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(f32, &str),
+{
     if !is_valid_video_id(video_id) {
         return Err("invalid videoId".to_string());
     }
@@ -114,6 +147,10 @@ pub async fn download_with_yt_dlp(
         .acquire()
         .await
         .map_err(|_| "downloader shut down".to_string())?;
+
+    if *cancel_rx.borrow() {
+        return Err("Download cancelled".to_string());
+    }
 
     let folder_str = if cfg.download_folder.trim().is_empty() {
         DownloaderConfig::default().download_folder
@@ -142,17 +179,25 @@ pub async fn download_with_yt_dlp(
         "opus" | "m4a" | "flac" | "mp3" | "wav" => cfg.format.as_str(),
         _ => "mp3",
     };
+    let quality = match cfg.audio_quality.as_str() {
+        "0" | "320K" | "192K" | "128K" => cfg.audio_quality.as_str(),
+        _ => "0",
+    };
 
     let mut cmd = tokio::process::Command::new("yt-dlp");
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     cmd.kill_on_drop(true);
-    cmd.stdout(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
-    cmd.arg("--no-playlist")
+    cmd.arg("--newline")
+        .arg("--progress")
+        .arg("--no-playlist")
         .arg("--extract-audio")
         .arg("--audio-format")
         .arg(fmt)
+        .arg("--audio-quality")
+        .arg(quality)
         .arg("--embed-thumbnail")
         .arg("--add-metadata")
         .arg("-P")
@@ -161,9 +206,14 @@ pub async fn download_with_yt_dlp(
         .arg(&output_file_tpl)
         .arg(&url);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("yt-dlp not available on PATH: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "yt-dlp not found on PATH. Install yt-dlp and ffmpeg (e.g. winget install yt-dlp.yt-dlp Gyan.FFmpeg).".to_string()
+        } else {
+            format!("yt-dlp failed to start: {e}")
+        }
+    })?;
+    let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let stderr_task = tokio::spawn(async move {
         let mut buf = Vec::new();
@@ -173,16 +223,51 @@ pub async fn download_with_yt_dlp(
         buf
     });
 
-    let wait_res = tokio::time::timeout(Duration::from_secs(600), child.wait()).await;
-    let status = match wait_res {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            let _ = child.kill().await;
-            return Err(format!("yt-dlp wait failed: {e}"));
-        }
-        Err(_) => {
-            let _ = child.kill().await;
-            return Err("yt-dlp timed out after 10 minutes".to_string());
+    on_progress(0.0, "starting");
+    let mut last_pct: f32 = -5.0;
+    let mut lines = stdout_pipe.map(|p| BufReader::new(p).lines());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+
+    let status = loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {
+                let _ = child.kill().await;
+                return Err("yt-dlp timed out after 10 minutes".to_string());
+            }
+            res = cancel_rx.changed() => {
+                if res.is_ok() && *cancel_rx.borrow() {
+                    let _ = child.kill().await;
+                    return Err("Download cancelled".to_string());
+                }
+            }
+            line_res = async {
+                match &mut lines {
+                    Some(reader) => reader.next_line().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match line_res {
+                    Ok(Some(line)) => {
+                        if let Some(pct) = parse_yt_dlp_progress(&line) {
+                            if (pct - last_pct).abs() >= 5.0 || pct >= 99.9 {
+                                last_pct = pct;
+                                on_progress(pct, "downloading");
+                            }
+                        } else if line.contains("[ExtractAudio]") || line.contains("[ffmpeg]") {
+                            on_progress(99.0, "converting");
+                        }
+                    }
+                    Ok(None) => {
+                        lines = None;
+                    }
+                    Err(_) => {
+                        lines = None;
+                    }
+                }
+            }
+            wait_res = child.wait(), if lines.is_none() => {
+                break wait_res.map_err(|e| format!("yt-dlp wait failed: {e}"))?;
+            }
         }
     };
 
@@ -229,5 +314,12 @@ mod tests {
         assert!(!is_valid_video_id("--exec calc"));
         assert!(!is_valid_video_id("../secret"));
         assert!(!is_valid_video_id(&"a".repeat(33)));
+    }
+
+    #[test]
+    fn parses_yt_dlp_progress_lines() {
+        assert_eq!(parse_yt_dlp_progress("[download]  42.3% of   3.45MiB at  1.20MiB/s"), Some(42.3));
+        assert_eq!(parse_yt_dlp_progress("[download] 100% of 4.00MiB"), Some(100.0));
+        assert_eq!(parse_yt_dlp_progress("[ExtractAudio] Destination: track.mp3"), None);
     }
 }

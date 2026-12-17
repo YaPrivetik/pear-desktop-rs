@@ -339,6 +339,104 @@ pub fn catalog() -> &'static [PluginDescriptor] {
             runtime: PluginRuntime::Backend,
             default_enabled: false,
         },
+        // New convenience & UX plugins
+        PluginDescriptor {
+            id: "sleep-timer",
+            name: "Sleep Timer",
+            description: "Pauses playback after a countdown or at the end of the current track.",
+            category: PluginCategory::AudioPlayback,
+            runtime: PluginRuntime::Frontend,
+            default_enabled: false,
+        },
+        PluginDescriptor {
+            id: "mini-player",
+            name: "Mini Player",
+            description: "Switches the window into a compact always-on-top mini player.",
+            category: PluginCategory::CoreUi,
+            runtime: PluginRuntime::Hybrid,
+            default_enabled: false,
+        },
+        PluginDescriptor {
+            id: "auto-pause",
+            name: "Auto-Pause on Lock & Calls",
+            description: "Pauses playback when Windows locks, sleeps, or a microphone becomes active.",
+            category: PluginCategory::AudioPlayback,
+            runtime: PluginRuntime::Backend,
+            default_enabled: false,
+        },
+        PluginDescriptor {
+            id: "resume-position",
+            name: "Resume Playback Position",
+            description: "Remembers playback timestamp for long tracks, mixes, and podcasts.",
+            category: PluginCategory::AudioPlayback,
+            runtime: PluginRuntime::Frontend,
+            default_enabled: false,
+        },
+        PluginDescriptor {
+            id: "audio-profiles",
+            name: "Audio Profiles per Device",
+            description: "Automatically switches equalizer presets and volume per audio output device.",
+            category: PluginCategory::AudioPlayback,
+            runtime: PluginRuntime::Frontend,
+            default_enabled: false,
+        },
+        PluginDescriptor {
+            id: "command-palette",
+            name: "Command Palette (Ctrl+K)",
+            description: "Quick keyboard search for player actions, presets, and plugins.",
+            category: PluginCategory::CoreUi,
+            runtime: PluginRuntime::Frontend,
+            default_enabled: false,
+        },
+        PluginDescriptor {
+            id: "ab-loop",
+            name: "A-B Loop & Bookmarks",
+            description: "Loops selected track segments and saves quick timestamp bookmarks.",
+            category: PluginCategory::AudioPlayback,
+            runtime: PluginRuntime::Frontend,
+            default_enabled: false,
+        },
+        PluginDescriptor {
+            id: "loudness-normalization",
+            name: "Loudness Normalization",
+            description: "Smooths volume differences between tracks, music videos, and uploads.",
+            category: PluginCategory::AudioPlayback,
+            runtime: PluginRuntime::Frontend,
+            default_enabled: false,
+        },
+        PluginDescriptor {
+            id: "local-history",
+            name: "Local History & Export",
+            description: "Records local play history with search and JSON, CSV, or M3U export.",
+            category: PluginCategory::Integrations,
+            runtime: PluginRuntime::Hybrid,
+            default_enabled: false,
+        },
+        PluginDescriptor {
+            id: "quick-track-actions",
+            name: "Quick Track Actions",
+            description: "One-click copy of track title, timestamped URL, lyrics, or cover art.",
+            category: PluginCategory::CoreUi,
+            runtime: PluginRuntime::Frontend,
+            default_enabled: false,
+        },
+        // Issue-driven additions
+        PluginDescriptor {
+            id: "auto-confirm-when-paused",
+            name: "Auto-Confirm When Paused",
+            description: "Automatically dismisses YouTube Music 'Continue watching?' pause dialogs.",
+            category: PluginCategory::AudioPlayback,
+            runtime: PluginRuntime::Frontend,
+            default_enabled: true,
+        },
+        PluginDescriptor {
+            id: "playlist-search",
+            name: "Playlist Searcher",
+            description: "Adds an instant search filter bar to playlist and Liked Music pages.",
+            category: PluginCategory::CoreUi,
+            runtime: PluginRuntime::Frontend,
+            default_enabled: false,
+        },
     ];
     CATALOG
 }
@@ -358,11 +456,27 @@ mod tests {
         for p in catalog() {
             assert!(ids.insert(p.id), "duplicate plugin id: {}", p.id);
         }
-        assert!(catalog().len() >= 35);
+        assert_eq!(catalog().len(), 50);
         assert!(find_plugin("api-server").is_some());
         assert!(find_plugin("discord").is_some());
         assert!(find_plugin("sponsorblock").is_some());
         assert!(find_plugin("synced-lyrics").is_some());
         assert!(find_plugin("do-not-track").is_some());
+        for new_id in [
+            "sleep-timer",
+            "mini-player",
+            "auto-pause",
+            "resume-position",
+            "audio-profiles",
+            "command-palette",
+            "ab-loop",
+            "loudness-normalization",
+            "local-history",
+            "quick-track-actions",
+            "auto-confirm-when-paused",
+            "playlist-search",
+        ] {
+            assert!(find_plugin(new_id).is_some(), "missing plugin: {new_id}");
+        }
     }
 }
