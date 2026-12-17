@@ -23,6 +23,7 @@
   align-items: center;
   justify-content: center;
   background: rgba(5, 6, 9, 0.74);
+  overscroll-behavior: contain;
   font-family: "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
   color: var(--pear-ui-text);
   opacity: 1;
@@ -63,6 +64,7 @@
 .pear-rail {
   width: 228px;
   flex-shrink: 0;
+  min-height: 0;
   background: var(--pear-ui-rail);
   border-right: 1px solid var(--pear-ui-border);
   display: flex;
@@ -70,6 +72,7 @@
   padding: 16px 10px;
   gap: 16px;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .pear-brand {
@@ -189,6 +192,8 @@
 .pear-main {
   flex: 1;
   min-width: 0;
+  min-height: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   background: var(--pear-ui-bg);
@@ -330,7 +335,9 @@
 
 .pear-modal-body {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 18px 20px 24px;
   display: flex;
   flex-direction: column;

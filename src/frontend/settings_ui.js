@@ -1485,6 +1485,15 @@
     overlay.addEventListener("click", (e) => {
       if (e.target === overlay) window.__PEAR_SETTINGS__.close();
     });
+    overlay.addEventListener("wheel", (e) => {
+      e.stopPropagation();
+      const scroller = e.target && e.target.closest
+        ? e.target.closest(".pear-modal-body, .pear-rail, .pear-history-list")
+        : null;
+      if (!scroller || scroller.scrollHeight <= scroller.clientHeight) {
+        e.preventDefault();
+      }
+    }, { passive: false });
 
     const modal = el("div", "pear-modal");
     const stopHotkeys = (e) => {
