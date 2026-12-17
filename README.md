@@ -20,24 +20,27 @@ Native Rust rewrite of [pear-devs/pear-desktop](https://github.com/pear-devs/pea
 |---|---|---|
 | **Core Stack** | Electron (Node.js + bundled Chromium) | Rust (`tao` + `wry` + `tokio` + `axum`) |
 | **WebView Engine** | Bundled Chromium | OS native WebView (Edge WebView2 on Windows) |
-| **Executable Size** | Bundled Electron runtime | Single ~5 MB binary |
+| **Executable Size** | `238.47 MB` EXE (`399.34 MB` unpacked) | `5.56 MB` single binary |
 | **Plugins** | JS/TS in Node.js | Native async Rust (`tokio`) + 50 built-in plugins |
 | **Audio DSP Overhead** | Depends on loaded scripts | Lazy `AudioContext` (initialized only when EQ/Compressor/Normalization/Visualizer/Skip-Silences are enabled) |
 | **Remote API (`26538`)** | Fastify / Node.js | `axum` HTTP + WebSocket with `--api-only` headless mode |
 | **License** | MIT | Apache-2.0 |
 
-## Benchmarks & Resource Usage (Measured on `v0.2.0`)
+## Benchmarks & Resource Usage (`v0.3.0` vs Official `v3.12.1`)
 
-> Windows 11 Pro, Ryzen 5 5500, 16 GB RAM, GTX 1070 (`--release`, `5.12 MB` binary).
+> Measured on clean isolated profiles (`--user-data-dir` / `--config-dir`): Windows 11 Pro, Ryzen 5 5500 (12 threads), 15.9 GB RAM, `--release` (`5.56 MB` binary vs official `238.47 MB` EXE / `399.34 MB` unpacked).
 
-| Scenario | Rust Host RAM (WS / Private) | WebView2 RAM (WS / Private) | Total RAM (WS / Private) | CPU |
-|---|---|---|---|---|
-| **Headless `--api-only`** | `10.89 MB` / `4.27 MB` | `0 MB` | `10.89 MB` / `4.27 MB` | `0.00%` |
-| **GUI + `music.youtube.com` (Active)** | `44.62 MB` / `9.80 MB` | `650.82 MB` / `460.23 MB` | `695.44 MB` / `470.03 MB` | `1.00%` |
-| **GUI (Tray Playing)** | `3.54 MB` / `9.84 MB` | `108.87 MB` / `441.66 MB` | `112.41 MB` / `451.50 MB` | `0.00%` |
-| **GUI (Tray Paused / `TrySuspend`)** | `8.25 MB` / `9.64 MB` | `196.01 MB` / `333.57 MB` | `204.26 MB` / `343.21 MB` | `0.00%` |
+| Scenario | Official `pear-desktop` `v3.12.1` (Total WS / Private, CPU) | `pear-desktop-rs` `v0.3.0` (Total WS / Private, CPU) | Rust Host Only (WS / Private) |
+|---|---|---|---|
+| **Cold Startup (Window Ready)** | `2,277 ms` | `51 ms` | `51 ms` |
+| **Initial Page Load (`0-8s`)** | `994.83 MB` / `753.29 MB`, `5%` (`79.02 MB` VRAM) | `646.36 MB` / `472.93 MB`, `7%` (`97.11 MB` VRAM) | - |
+| **Active GUI (`music.youtube.com`)** | `1,186.21 MB` / `821.53 MB`, `3%` | `657.16 MB` / `479.36 MB`, `0%` | `37.48 MB` / `9.20 MB` |
+| **Minimized Window** | `883.55 MB` / `668.45 MB`, `1%` | `601.84 MB` / `405.78 MB`, `0%` | `37.44 MB` / `9.12 MB` |
+| **Tray (`TrySuspend`)** | - | `593.90 MB` / `394.95 MB`, `0%` | `37.45 MB` / `9.12 MB` |
+| **Headless `--api-only`** | - | `16.58 MB` / `5.12 MB`, `0%` | `16.58 MB` / `5.12 MB` |
 
-- **Headless API throughput (`--api-only`)**: `1,194.6 req/s`, avg `0.812 ms` (p95 `1.175 ms`, p99 `1.478 ms`).
+- **Memory savings vs Electron**: `-44.6%` Working Set (`-41.7%` Private) in Active GUI, `-31.9%` Working Set (`-39.3%` Private) when Minimized.
+- **Headless API throughput (`--api-only`, measured on `v0.2.0`)**: `1,194.6 req/s`, avg `0.812 ms` (p95 `1.175 ms`, p99 `1.478 ms`).
 
 ## Architecture
 
